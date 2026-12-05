@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: '1'
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify tag and fetch pinned build dependencies
+        env:
+          GH_TOKEN: ${{ secrets.SDK_READ_TOKEN }}
+        run: |
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$' -or $env:RELEASE_TAG -ne "v$version") {
+            throw 'The release tag must match VERSION'
+          }
+          if (!$env:GH_TOKEN) { throw 'Configure SDK_READ_TOKEN with read access to BBK9288S-sdk' }
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' submodule update --init sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python sdk/tools/bootstrap.py
+      - name: Build and verify D300 application
+        run: |
+          python build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_native_video.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/package.py
+      - name: Publish the tested package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          gh release create $env:RELEASE_TAG dist/gameboy.exe "dist/9288S-GB-$version.zip" dist/SHA256SUMS.txt --verify-tag --prerelease --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,19 @@
+{
+  "Peanut-GB": {
+    "url": "https://github.com/deltabeard/Peanut-GB",
+    "commit": "d0bcca771c83a2638c93a9ae61f3d51f226dc905",
+    "upstream_sha256": "cf7777068492474d084f7dca0b00724d4dcdeab7f9a6c91a5d3a82e60d1cf728",
+    "local_sha256": "9b00d3584042426cdee840fc261d10ebd3ca7f2f3de983088f49e6ff20277879",
+    "patches": [
+      "Return safely after invalid opcode/read callbacks",
+      "Yield a halted CPU at frame boundaries and preserve HALT until a pending interrupt",
+      "Align LCD callback pixels to four bytes for packed 32-bit reads",
+      "Batch CPU and peripheral timing and integrate the 9288S native rendering and audio paths"
+    ]
+  },
+  "sdk": {
+    "url": "https://github.com/HelloClyde/BBK9288S-sdk",
+    "commit": "b5101489ac9524f5e75e3ca9115bf69a36861906",
+    "build_patch": "tools/sdk-9288s.patch"
+  }
+}
