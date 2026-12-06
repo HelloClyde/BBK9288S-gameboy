@@ -2,16 +2,22 @@
 #define GB9288_BULK_CPU_H
 
 enum { GB_BULK_COPY_BC=1, GB_BULK_COPY_C, GB_BULK_STACK_ROWS, GB_BULK_STRIDE, GB_BULK_FILL8,
-       GB_BULK_COPY2_BC, GB_BULK_COPY_C_FROM_DE };
+       GB_BULK_COPY2_BC, GB_BULK_COPY_C_FROM_DE, GB_BULK_COPY_D_FROM_BC, GB_BULK_FILL_STRIDE4 };
 
 static unsigned gb9288_bulk_kind(const uint8_t *code,unsigned bytes){
     if(bytes<4)return 0;
     switch(code[0]){
+    case 0x0a:
+        /* LD A,(BC); INC BC; LD (HL+),A; DEC D; JR NZ back. */
+        return bytes>=6&&code[1]==0x03&&code[2]==0x22&&code[3]==0x15&&
+               code[4]==0x20&&code[5]==0xfa?GB_BULK_COPY_D_FROM_BC:0;
     case 0x1a:
         /* LD A,(DE); INC DE; LD (HL+),A; DEC C; JR NZ back. */
         return bytes>=6&&code[1]==0x13&&code[2]==0x22&&code[3]==0x0d&&
                code[4]==0x20&&code[5]==0xfa?GB_BULK_COPY_C_FROM_DE:0;
     case 0x22:
+        if(bytes>=7&&code[1]==0x23&&code[2]==0x23&&code[3]==0x23&&
+                code[4]==5&&code[5]==0x20&&code[6]==0xf9)return GB_BULK_FILL_STRIDE4;
         /* LD (HL+),A; DEC B/C/D/E; JR NZ back. */
         return (code[1]&0xe7)==5&&code[2]==0x20&&code[3]==0xfc?GB_BULK_FILL8:0;
     case 0x2a:
@@ -113,15 +119,17 @@ static unsigned gb9288_bulk_stack(struct cpu_registers_s *r,struct gb_s *g,
 
 static unsigned gb9288_bulk_copy(struct cpu_registers_s *r,struct gb_s *g,unsigned kind,unsigned capacity,unsigned finish){
     unsigned from_de=kind==GB_BULK_COPY_C_FROM_DE;
-    uint16_t *source_reg=from_de?&r->de.reg:&r->hl.reg;
-    uint16_t *dest_reg=from_de?&r->hl.reg:&r->de.reg;
+    unsigned from_bc=kind==GB_BULK_COPY_D_FROM_BC;
+    uint16_t *source_reg=from_bc?&r->bc.reg:from_de?&r->de.reg:&r->hl.reg;
+    uint16_t *dest_reg=(from_de||from_bc)?&r->hl.reg:&r->de.reg;
+    uint8_t *counter8=from_bc?&r->de.bytes.d:&r->bc.bytes.c;
     unsigned dest_limit,source_limit,address=*dest_reg;
     const uint8_t *source=gb9288_bulk_source(g,*source_reg,&source_limit);
     uint8_t *dest=gb9288_bulk_destination(g,address,&dest_limit);
     if(!source||!dest)return 0;
 
     unsigned doubled=kind==GB_BULK_COPY2_BC,full_counter=kind==GB_BULK_COPY_BC||doubled;
-    unsigned counter=full_counter?r->bc.reg:r->bc.bytes.c;
+    unsigned counter=full_counter?r->bc.reg:*counter8;
     if(!counter)counter=full_counter?65536:256;
     unsigned count=gb9288_bulk_min(capacity,counter-!finish);
     count=gb9288_bulk_min(count,gb9288_bulk_min(source_limit,dest_limit>>doubled));
@@ -161,13 +169,13 @@ static unsigned gb9288_bulk_copy(struct cpu_registers_s *r,struct gb_s *g,unsign
         r->bc.reg=(uint16_t)(counter-count);
         r->a=r->bc.bytes.b|r->bc.bytes.c;r->f.reg=r->a?0:128;
     }else{
-        r->bc.bytes.c=(uint8_t)(counter-count);
-        r->a=value;r->f.reg=(uint8_t)((r->f.reg&31)|pgb_dec_flags[r->bc.bytes.c]);
+        *counter8=(uint8_t)(counter-count);
+        r->a=value;r->f.reg=(uint8_t)((r->f.reg&31)|pgb_dec_flags[*counter8]);
     }
     return count;
 }
 
-static unsigned gb9288_bulk_fill8(struct cpu_registers_s *r,struct gb_s *g,unsigned opcode,unsigned capacity,unsigned finish){
+static unsigned gb9288_bulk_fill8(struct cpu_registers_s *r,struct gb_s *g,unsigned opcode,unsigned capacity,unsigned finish,unsigned stride4){
     uint8_t *counter;
     switch(opcode){
     case 0x05:counter=&r->bc.bytes.b;break;
@@ -178,6 +186,11 @@ static unsigned gb9288_bulk_fill8(struct cpu_registers_s *r,struct gb_s *g,unsig
     unsigned address=r->hl.reg,dest_limit;
     uint8_t *dest=gb9288_bulk_destination(g,address,&dest_limit);
     if(!dest)return 0;
+    if(stride4){
+        if((address<0xc000||address>=0xfe00)&&
+                !(address>=0x9800&&address<0xa000))return 0;
+        dest_limit=(dest_limit+3)/4;
+    }
     unsigned remaining=(*counter?*counter:256)-!finish;
     unsigned count=gb9288_bulk_min(gb9288_bulk_min(remaining,dest_limit),capacity);
     if(!count)return 0;
@@ -186,18 +199,23 @@ static unsigned gb9288_bulk_fill8(struct cpu_registers_s *r,struct gb_s *g,unsig
 #ifdef GB_ENABLE_MAPPED_CART_RAM
     if(address>=0xa000&&address<0xc000&&!ram_dirty)tracked=1;
 #endif
-    if(tracked){
+    if(stride4){
+        if(tracked){
+            for(unsigned i=0;i<count;i++)gb9288_bulk_store(g,dest+i*4,address+i*4,r->a);
+        }else for(unsigned i=0;i<count;i++)dest[i*4]=r->a;
+    }else if(tracked){
         for(unsigned i=0;i<count;i++)gb9288_bulk_store(g,dest+i,address+i,r->a);
     }else memset(dest,r->a,count);
-    r->hl.reg=(uint16_t)(r->hl.reg+count);
+    r->hl.reg=(uint16_t)(r->hl.reg+(count<<(stride4?2:0)));
     *counter=(uint8_t)(*counter-count);
     r->f.reg=(uint8_t)((r->f.reg&31)|pgb_dec_flags[*counter]);
     return count;
 }
 
+enum { GB_BULK_KEEP_EXIT, GB_BULK_RAM_ONLY, GB_BULK_BEFORE_DRAW };
 static inline __attribute__((always_inline)) unsigned gb9288_bulk_before_event(
         struct gb_s *g,struct cpu_registers_s *r,uint16_t pc,unsigned budget,
-        unsigned deadline,unsigned ram_only,unsigned *elapsed){
+        unsigned deadline,unsigned mode,unsigned *elapsed){
     if(budget<3||deadline<=24||pc>=0x8000||!read_map[pc>>12])return 0;
     unsigned offset=pc&4095,bytes=4096-offset;
     const uint8_t *code=read_map[pc>>12]+offset;
@@ -206,7 +224,7 @@ static inline __attribute__((always_inline)) unsigned gb9288_bulk_before_event(
 #ifdef GB_DISABLE_BULK_STACK_ROWS
     if(kind==GB_BULK_STACK_ROWS)return 0;
 #endif
-    if(ram_only){
+    if(mode==GB_BULK_RAM_ONLY){
         unsigned dest=kind==GB_BULK_COPY_BC||kind==GB_BULK_COPY_C||kind==GB_BULK_COPY2_BC?
             r->de.reg:r->hl.reg;
         if(dest>=0x8000&&dest<0xa000)return 0;
@@ -223,22 +241,25 @@ static inline __attribute__((always_inline)) unsigned gb9288_bulk_before_event(
         cycles=36;capacity=gb9288_bulk_min(budget/5,before_event/36);break;
     case GB_BULK_FILL8:
         steps=3;cycles=24;capacity=gb9288_bulk_min(budget/3,before_event/24);break;
+    case GB_BULK_FILL_STRIDE4:
+        steps=6;cycles=48;capacity=gb9288_bulk_min(budget/6,before_event/48);break;
     default:
         capacity=gb9288_bulk_min(budget/5,before_event/40);break;
     }
     if(!capacity)return 0;
 
-    unsigned count;
+    unsigned finish=mode!=GB_BULK_KEEP_EXIT,count;
     if(kind==GB_BULK_STRIDE)count=gb9288_bulk_stride(r,g,capacity);
     else if(kind==GB_BULK_STACK_ROWS)count=gb9288_bulk_stack(r,g,code,bytes,capacity);
-    else if(kind==GB_BULK_FILL8)count=gb9288_bulk_fill8(r,g,code[1],capacity,ram_only);
-    else count=gb9288_bulk_copy(r,g,kind,capacity,ram_only);
+    else if(kind==GB_BULK_FILL8)count=gb9288_bulk_fill8(r,g,code[1],capacity,finish,0);
+    else if(kind==GB_BULK_FILL_STRIDE4)count=gb9288_bulk_fill8(r,g,5,capacity,finish,1);
+    else count=gb9288_bulk_copy(r,g,kind,capacity,finish);
     if(!count)return 0;
     r->pc.reg=(uint16_t)(pc+(kind==GB_BULK_STACK_ROWS?5*count:0));
     *elapsed=cycles*count;
     /* A RAM batch can retire the untaken loop branch at its shorter cost. */
-    if(ram_only&&(r->f.reg&128)&&kind!=GB_BULK_STACK_ROWS&&kind!=GB_BULK_STRIDE){
-        unsigned length=kind==GB_BULK_FILL8?4:kind==GB_BULK_COPY_BC?8:kind==GB_BULK_COPY2_BC?10:6;
+    if(finish&&(r->f.reg&128)&&kind!=GB_BULK_STACK_ROWS&&kind!=GB_BULK_STRIDE){
+        unsigned length=kind==GB_BULK_FILL8?4:kind==GB_BULK_COPY_BC?8:kind==GB_BULK_COPY2_BC?10:kind==GB_BULK_FILL_STRIDE4?7:6;
         r->pc.reg=(uint16_t)(pc+length);
         *elapsed-=4;
     }
@@ -247,7 +268,7 @@ static inline __attribute__((always_inline)) unsigned gb9288_bulk_before_event(
 
 static unsigned gb9288_bulk_execute(struct gb_s *g,struct cpu_registers_s *r,uint16_t pc,unsigned budget){
     unsigned elapsed;
-    unsigned steps=gb9288_bulk_before_event(g,r,pc,budget,g->timer_next,0,&elapsed);
+    unsigned steps=gb9288_bulk_before_event(g,r,pc,budget,g->timer_next,GB_BULK_KEEP_EXIT,&elapsed);
     if(steps){
         g->timer_pending+=elapsed;
         g->timer_next-=elapsed;

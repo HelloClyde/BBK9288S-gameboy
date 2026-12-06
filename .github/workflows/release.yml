@@ -16,26 +16,35 @@ jobs:
     env:
       PYTHONUTF8: '1'
       RELEASE_TAG: ${{ github.ref_name }}
+      SDK_ACCESS: ${{ secrets.SDK_READ_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Verify tag and fetch pinned build dependencies
-        env:
-          GH_TOKEN: ${{ secrets.SDK_READ_TOKEN }}
+      - name: Verify the release tag
         run: |
           $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$' -or $env:RELEASE_TAG -ne "v$version") {
             throw 'The release tag must match VERSION'
           }
-          if (!$env:GH_TOKEN) { throw 'Configure SDK_READ_TOKEN with read access to BBK9288S-sdk' }
+      - name: Report local build fallback
+        if: env.SDK_ACCESS != 'true'
+        run: |
+          'SDK_READ_TOKEN is unavailable. Publish the verified local D300, ZIP and checksum using the tag above.' >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: env.SDK_ACCESS == 'true'
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned build dependencies
+        if: env.SDK_ACCESS == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SDK_READ_TOKEN }}
+        run: |
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' submodule update --init sdk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python sdk/tools/bootstrap.py
       - name: Build and verify D300 application
+        if: env.SDK_ACCESS == 'true'
         run: |
           python build.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -43,6 +52,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/package.py
       - name: Publish the tested package
+        if: env.SDK_ACCESS == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

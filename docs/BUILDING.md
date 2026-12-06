@@ -10,7 +10,7 @@
 
 ## 资源与测试
 
-- 诊断 ROM、图标与界面字模已生成并随源码收录。用 Pillow 和 `python tools/generate_assets.py` 重建诊断 ROM 和图标。重新生成字模时使用 `--font <字体文件>`，来源和再分发许可需与生成文件对应。
+- 诊断 ROM、图标与原点阵字模随源码收录，常规构建直接使用这些资源。需要重绘时，使用 Pillow 和 `python tools/generate_assets.py --font <已获相应授权的字体文件>`。原字模的来源与分发范围见 [NOTICE.md](../NOTICE.md)。
 - 宿主回归使用 GCC 和 Pillow。执行 `python tools/test.py`。如已获取 Peanut-GB 上游 `d0bcca771c83a2638c93a9ae61f3d51f226dc905` 的检出，可追加 `--upstream <目录>` 检查官方 CPU 和 LCD 测试。
 - 原生视频组件用 `python tools/test_native_video.py` 在固定的 QEMU S1C33 上执行。无需固件和 NAND，覆盖像素打包、对齐、批量搬屏及缓冲区边界。
 
@@ -18,4 +18,4 @@
 
 `CI` 在推送 `main` 和拉取请求时跑宿主回归。手动运行 `CI` 可同时验证 D300 编译、原生视频组件和安装包。标签 `v` 加 [VERSION](../VERSION) 的版本号触发预发布，使用同一 runner 验证并上传 `gameboy.exe`、安装 ZIP 和校验文件。
 
-原生作业使用仓库的 `SDK_READ_TOKEN`，只需对 `HelloClyde/BBK9288S-sdk` 有 Contents 读取权限，用于取固定子模块和私有依赖。公开应用仓库后，能够读应用源码的访客仍需相应 SDK 构建权限。宋体字模的来源与分发边界见 [NOTICE.md](../NOTICE.md)。
+原生作业使用仓库的 `SDK_READ_TOKEN`，只需对 `HelloClyde/BBK9288S-sdk` 有 Contents 读取权限，用于取固定子模块和私有依赖。未配置该凭据时，由维护者上传本地构建并验证的同一组发布产物。公开应用源码后，原生构建仍需读取 SDK。

@@ -19,6 +19,7 @@ __pycache__/
 *.sav.bad
 *.rtc
 *.[sS][aA][vV]
+*.[sS][tT][aAbB]
 *.BAK
 *.TMP
 *.BAD

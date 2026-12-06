@@ -66,7 +66,8 @@ static inline __attribute__((always_inline)) void gb9288_advance_visible_lines(s
         unsigned line,unsigned before,unsigned elapsed){
     unsigned total=before+elapsed,passed=__gb_visible_lines(total);
     unsigned last_line=line+passed,last_cycle=total-passed*LCD_LINE_CYCLES;
-    if(__gb_lcd_render_visible(g)){
+    unsigned render=__gb_lcd_render_visible(g);
+    if(render){
         unsigned draw=line+(before>=LCD_MODE2_OAM_SCAN_END);
         unsigned end=last_line+(last_cycle>=LCD_MODE2_OAM_SCAN_END);
 #if defined(GB_ENABLE_LY_PACKED_RANGE) && defined(PEANUT_GB_PACKED_HALT_DRAW) && PEANUT_GB_HIGH_LCD_ACCURACY
@@ -87,17 +88,18 @@ static inline __attribute__((always_inline)) void gb9288_advance_visible_lines(s
     }
     __gb_idle_clock(g,elapsed);
 #ifdef PEANUT_GB_TIMER_OVERFLOW_BATCH
-    /* Deferred drawing never crosses the first serial or TIMA interrupt. */
+    /* Deferred drawing stops at the first serial, TIMA or LYC event. */
     if(g->hram_io[IO_TAC]&IO_TAC_ENABLE_MASK)__gb_advance_tima(g,elapsed);
     if(__gb_serial_clocked(g))g->counter.serial_count+=elapsed;
 #endif
     g->counter.lcd_count=last_cycle;
     g->hram_io[IO_LY]=(uint8_t)last_line;
     unsigned stat=g->hram_io[IO_STAT];
-    if(passed)stat=(stat&~STAT_LYC_COINC)|(last_line==g->hram_io[IO_LYC]?STAT_LYC_COINC:0);
+    if(passed)stat=__gb_visible_lyc(g,stat,line,last_line);
     g->hram_io[IO_STAT]=(uint8_t)((stat&~STAT_MODE)|__gb_visible_mode(last_cycle));
     g->timer_pending=0;
-    __gb_update_deadline(g);
+    /* The entire span was proven visible and batchable by the caller. */
+    g->timer_next=__gb_limit_peripheral(g,__gb_visible_deadline(last_line,last_cycle,render));
 }
 
 /* A taken JR NZ can leave the CPU in the proven loop through many visible
@@ -107,7 +109,8 @@ static __attribute__((noinline)) unsigned gb9288_poll_visible_lines(struct gb_s 
     if(!gb9288_ly_wait_can_batch(g))return 0;
     unsigned line=g->hram_io[IO_LY],before=g->counter.lcd_count,pending=g->timer_pending;
     unsigned stop=compared>line&&compared<LCD_HEIGHT?compared:LCD_HEIGHT;
-    unsigned start=before+pending+current_cycles,limit=(stop-line)*LCD_LINE_CYCLES;
+    unsigned start=before+pending+current_cycles;
+    unsigned limit=before+__gb_limit_lyc(g,(stop-line)*LCD_LINE_CYCLES-before);
     if(start+period>=limit)return 0;
     unsigned room=limit-start-1;
     unsigned count=period==32?room/32:room/28;
@@ -150,6 +153,8 @@ static __attribute__((noinline)) unsigned gb9288_poll_exit(struct gb_s *g,struct
     unsigned vblank=(LCD_HEIGHT-line)*LCD_LINE_CYCLES;
 #ifdef PEANUT_GB_TIMER_OVERFLOW_BATCH
     vblank=before+__gb_limit_peripheral(g,vblank-before);
+#else
+    vblank=before+__gb_limit_lyc(g,vblank-before);
 #endif
     if(start>=vblank)return 0;
     /* LY increases until the frame boundary. Find the earliest scanline
@@ -212,7 +217,8 @@ static inline __attribute__((always_inline)) unsigned gb9288_poll_loop(struct gb
     unsigned deadline=g->timer_next;
     if(deadline<=current_cycles+period)return 0;
 #ifdef PEANUT_GB_LCD_EVENT_BATCH
-    if(__gb_lcd_batch_active(g)){
+    /* Deferred LCD advancement does not make LY constant across scanlines. */
+    if(__gb_lcd_register_batch_active(g)){
         uint_fast32_t position=g->counter.lcd_count+g->timer_pending;
         if(position+current_cycles+period>=LCD_LINE_CYCLES)return 0;
         unsigned until_ly=LCD_LINE_CYCLES-position;

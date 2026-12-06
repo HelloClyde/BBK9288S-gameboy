@@ -10,9 +10,11 @@ def main():
     for name in ['demo.SAV','demo.BAK','demo.TMP','demo.BAD','banks.SAV','banks.BAK','banks.TMP']:
         (work/name).unlink(missing_ok=True)
     run(['gcc','-O2','-std=c99','tests/test_video.c','-o','build/test-video.exe']);run([ROOT/'build/test-video.exe'])
+    run(['gcc','-O2','-std=c99','tests/test_keyboard.c','-o','build/test-keyboard.exe']);run([ROOT/'build/test-keyboard.exe'])
     run(['gcc','-O2','-std=c99','tests/test_frameskip.c','-o','build/test-frameskip.exe']);run([ROOT/'build/test-frameskip.exe'])
     run(['gcc','-O2','-std=c99','tests/test_audio.c','-o','build/test-audio.exe']);run([ROOT/'build/test-audio.exe'])
     run(['gcc','-O2','-std=c99','tests/test_core.c','-o','build/test-core.exe']);run([ROOT/'build/test-core.exe'])
+    run(['gcc','-O2','-std=c99','tests/test_control_patches.c','-o','build/test-control-patches.exe']);run([ROOT/'build/test-control-patches.exe'])
     run(['gcc','-O2','-std=c99','tests/test_alu.c','-o','build/test-alu.exe']);run([ROOT/'build/test-alu.exe'])
     for name,defines in [('packed',[]),('callback',['-DGB_DISABLE_PACKED_LCD=1'])]:
         target=ROOT/('build/test-halt-'+name+'.exe')
@@ -22,7 +24,9 @@ def main():
     sweep=['HALT_BACKGROUND_SWEEP','HALT_VIEWPORT','TWO_BIT_GAME','WORLD_BACKGROUND','CIRCULAR_WORLD_COPY',
            'NARROW_RENDER_KEYS','HALT_SPRITE_CACHE','GLOBAL_SPRITE_SORT','PACKED_SPRITE_ROWS','SWEEP_SPRITE_LIST',
            'HALF_BYTE_WORLD_ROWS','PADDED_WORLD_SEAM']
-    for name,defines in [('fast',[]),('packed-halt',packed_halt),('background-sweep',packed_halt+sweep),('reference',[])]:
+    timed_halt=['LCD_EVENT_BATCH','LYC_EVENT_BATCH','TIMER_OVERFLOW_BATCH','TIMED_HALT_BATCH','LY_PACKED_RANGE']
+    for name,defines in [('fast',[]),('packed-halt',packed_halt),('background-sweep',packed_halt+sweep),
+                         ('timed-lyc',packed_halt+sweep+timed_halt),('reference',[])]:
         flags=['-DGB_ENABLE_'+flag+'=1' for flag in defines]
         if name=='reference':flags.append('-DGB_DISABLE_FAST_HALT=1')
         target=ROOT/('build/test-halt-cases-'+name+'.exe')
@@ -33,12 +37,17 @@ def main():
     lcd_results=[]
     lcd_batch=['-DGB_ENABLE_LCD_EVENT_BATCH=1']
     for name,defines in [('ordinary',[]),('batched',lcd_batch),
-                         ('reuse-deadline',[*lcd_batch,'-DGB_ENABLE_LCD_REUSE_DEADLINE=1'])]:
+                         ('reuse-deadline',[*lcd_batch,'-DGB_ENABLE_LCD_REUSE_DEADLINE=1']),
+                         ('lyc',[*lcd_batch,'-DGB_ENABLE_LCD_REUSE_DEADLINE=1',
+                                 '-DGB_ENABLE_LYC_EVENT_BATCH=1','-DGB_ENABLE_TIMER_OVERFLOW_BATCH=1']),
+                         ('vblank',[*lcd_batch,'-DGB_ENABLE_LCD_REUSE_DEADLINE=1',
+                                    '-DGB_ENABLE_LYC_EVENT_BATCH=1','-DGB_ENABLE_TIMER_OVERFLOW_BATCH=1',
+                                    '-DGB_ENABLE_VBLANK_EVENT_BATCH=1'])]:
         target=ROOT/('build/test-lcd-events-'+name+'.exe')
         run(['gcc','-O2','-std=c99',*defines,'tests/test_lcd_event_batch.c','-o',target])
         lcd_results.append(subprocess.check_output([str(target)],cwd=ROOT))
     assert all(result==lcd_results[0] for result in lcd_results[1:]),'Batched LCD register observations or frames differ from ordinary events'
-    print('PASS: 96 active LCD contexts match ordinary events; STAT/LY reads, LYC/STAT writes, VBlank and TIMA',flush=True)
+    print('PASS: 144 LCD contexts match ordinary events; STAT/LY reads, LYC/STAT writes, VBlank and TIMA',flush=True)
     run(['gcc','-O2','-std=c99','tests/test_fast_cpu.c','-o','build/test-fast-cpu.exe']);run([ROOT/'build/test-fast-cpu.exe'])
     run(['gcc','-O2','-std=c99','tests/test_fast_8bit.c','-o','build/test-fast-8bit.exe']);run([ROOT/'build/test-fast-8bit.exe'])
     run(['gcc','-O2','-std=c99','tests/test_fast_blocks.c','-o','build/test-fast-blocks.exe']);run([ROOT/'build/test-fast-blocks.exe'])

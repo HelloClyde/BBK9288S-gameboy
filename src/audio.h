@@ -33,15 +33,19 @@ static inline void gb9288_audio_count(struct gb_s *g,uint_fast32_t clocks){
     if(gb9288_audio_enabled(g))gb_audio->clocks+=(uint32_t)clocks;
 }
 
-static __attribute__((noinline)) void gb_audio_render(struct gb_s *g){
+static __attribute__((noinline)) void gb_audio_render_at(struct gb_s *g,uint32_t now){
     GbAudio *sound=gb_audio;
-    uint32_t now=sound->clocks;
-#ifdef PEANUT_GB_BATCH_TIMING
-    now+=(uint32_t)g->timer_pending;
-#endif
     uint32_t elapsed=now-sound->rendered;
     if(!elapsed)return;
     sound->rendered=now;
+    if(elapsed<GB_APU_DIV_PERIOD-sound->div_phase){
+        unsigned units=sound->sample_phase+elapsed*125u;
+        if(units<65536u){
+            sound->div_phase+=elapsed;
+            sound->sample_phase=units;
+            return;
+        }
+    }
     unsigned head=sound->head;
     unsigned room=GB_AUDIO_QUEUE-(head-sound->tail);
     while(elapsed){
@@ -74,6 +78,19 @@ static __attribute__((noinline)) void gb_audio_render(struct gb_s *g){
     sound->head=head;
 }
 
+static inline uint32_t gb_audio_time(const struct gb_s *g){
+#ifdef PEANUT_GB_BATCH_TIMING
+    return gb_audio->clocks+(uint32_t)g->timer_pending;
+#else
+    (void)g;
+    return gb_audio->clocks;
+#endif
+}
+
+static void gb_audio_render(struct gb_s *g){
+    gb_audio_render_at(g,gb_audio_time(g));
+}
+
 static unsigned gb9288_audio_read(struct gb_s *g,unsigned reg){
     /* Only NR52 exposes clocked channel state. Sweep changes frequency bits
      * that read back as ones, and our wave RAM reads return the stored byte. */
@@ -81,9 +98,21 @@ static unsigned gb9288_audio_read(struct gb_s *g,unsigned reg){
     return gb_apu_read(&gb_audio->apu,g->hram_io,reg);
 }
 
-static void gb9288_audio_write(struct gb_s *g,unsigned reg,unsigned value){
-    gb_audio_render(g);
+/* Some APU writes leave the generated signal exactly as it was.
+ * The sample clock can advance at the next sound event or frame boundary. */
+static void gb_audio_write_at(struct gb_s *g,unsigned reg,unsigned value,uint32_t time){
+    unsigned power=g->hram_io[0x26]&128u;
+    if(reg>=0x24){
+        if(reg<0x26&&(!power||g->hram_io[reg]==value))return;
+        if(reg==0x26&&power==(value&128u)){g->hram_io[0x26]=(uint8_t)power;return;}
+        if((reg>=0x27&&reg<0x30)||(reg>=0x30&&g->hram_io[reg]==value))return;
+    }else if(!power&&reg!=0x11&&reg!=0x16&&reg!=0x1b&&reg!=0x20)return;
+    gb_audio_render_at(g,time);
     gb_apu_write(&gb_audio->apu,g->hram_io,reg,value);
+}
+
+static void gb9288_audio_write(struct gb_s *g,unsigned reg,unsigned value){
+    gb_audio_write_at(g,reg,value,gb_audio_time(g));
 }
 
 static void gb9288_audio_reset_divider(struct gb_s *g){

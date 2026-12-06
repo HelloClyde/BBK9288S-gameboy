@@ -1,4 +1,4 @@
-"""Generate original diagnostic ROM and a small UI font (Pillow, Windows SimSun)."""
+"""Regenerate the diagnostic ROM, launcher icon and UI glyph table."""
 import argparse
 from pathlib import Path
 import json, hashlib
@@ -8,9 +8,9 @@ ROOT=Path(__file__).resolve().parents[1]
 def c_array(name,data):
     return 'static const unsigned char '+name+'['+str(len(data))+']={\n'+''.join(','.join(f'0x{b:02x}' for b in data[i:i+24])+',\n' for i in range(0,len(data),24))+'};\n'
 
-def demo():
+def demo(source):
     image=Image.new('L',(160,144),255);d=ImageDraw.Draw(image)
-    f=ImageFont.truetype(str(FONT),12);small=ImageFont.truetype(str(FONT),10)
+    f=ImageFont.truetype(str(source),12);small=ImageFont.truetype(str(source),10)
     d.rectangle((3,3,156,140),outline=0,width=2)
     for x in range(4):d.rectangle((8+x*36,9,39+x*36,23),fill=255-x*85)
     for y,t in [(30,'9288S GAME BOY'),(49,'原创测试 ROM'),(75,'方向键：滚动画面'),(92,'A / B：改变灰阶'),(109,'START：复位视角')]:
@@ -128,8 +128,7 @@ def font(source):
     (ROOT/'src/ui_font.h').write_text(text)
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description='Generate the diagnostic ROM and launcher icon, plus an optional glyph table.')
-    parser.add_argument('--font',type=Path,help='font file to rasterize into src/ui_font.h')
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--font',type=Path,required=True,help='font file for the demo and UI glyphs')
     args=parser.parse_args()
-    demo();gameboy_icon()
-    if args.font:font(args.font)
+    demo(args.font);gameboy_icon();font(args.font)

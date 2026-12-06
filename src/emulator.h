@@ -176,10 +176,23 @@ static __attribute__((noinline)) void gb_materialize_render_buffer(void){
 }
 
 static inline void gb_commit_render_buffer(void){
-    gb_materialize_render_buffer();
-    GbGamePixels *finished=render_buffer;
-    render_buffer=presented_buffer;
-    presented_buffer=finished;
+#ifdef GB_DIRTY_LCD_ROWS
+    /* Apply sparse changes to the completed image at the frame boundary. */
+    const gb_video_word_t *marks=(const gb_video_word_t *)render_written;
+    uint32_t written=0;
+    for(unsigned i=0;i<LCD_HEIGHT/4;i++)written+=marks[i];
+    written=(written*0x01010101u)>>24;
+    if(written<LCD_HEIGHT/2){
+        gb_copy_game_rows((volatile gb_video_word_t *)complete_frame,
+                          (const gb_video_word_t *)render_frame,render_written);
+    }else
+#endif
+    {
+        gb_materialize_render_buffer();
+        GbGamePixels *finished=render_buffer;
+        render_buffer=presented_buffer;
+        presented_buffer=finished;
+    }
 #ifdef GB_DIRTY_LCD_ROWS
     GbWrittenRows *finished_rows=working_rows;
     working_rows=completed_rows;
@@ -687,6 +700,9 @@ static int emulator_slice(uint8_t pressed,unsigned budget){
     gb.direct.joypad=(uint8_t)~pressed;
     if(!frame_active){
         gb.gb_frame=false;frame_active=1;frame_steps=0;
+#ifdef GB_PACED_NATIVE_BLOCKS
+        gb9288_block_frame_begin();
+#endif
 #if defined(GB_ENABLE_PROFILE) && !defined(GB_HOST)
         frame_compute_ticks=0;
 #endif

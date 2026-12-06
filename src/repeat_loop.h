@@ -1,7 +1,7 @@
 #ifndef GB9288_REPEAT_LOOP_H
 #define GB9288_REPEAT_LOOP_H
 
-enum { GB_REPEAT_CELLS=48, GB_REPEAT_LOOPS=8, GB_REPEAT_STEPS=160 };
+enum { GB_REPEAT_CELLS=48, GB_REPEAT_LOOPS=32, GB_REPEAT_STEPS=160 };
 
 typedef struct {
     uint16_t offset;
@@ -17,8 +17,9 @@ typedef struct {
 
 typedef struct {
     unsigned key;
-    uint32_t retry_frame;
-    uint8_t failures,unsupported;
+    uint32_t retry_frame,seen_frame;
+    struct cpu_registers_s seen_cpu;
+    uint8_t failures,unsupported,changing_states;
     GbRepeatLoop loop;
 } GbRepeatCache;
 
@@ -104,6 +105,11 @@ static void gb_repeat_publish(struct gb_s *g,const GbRepeatLoop *loop){
 static __attribute__((noinline)) int gb_repeat_candidate(const uint8_t *code,unsigned offset){
     unsigned distance=256u-code[1];
     if(distance<16||distance>128||offset+2<distance)return 0;
+    /* A counter increment feeding the exit comparison does not leave the
+     * same register state on consecutive trips around the loop. */
+    unsigned move=code[-3];
+    if(code[-2]==0xfe&&move>=0x78&&move<=0x7d&&
+            (code[-4]&0xfe)==4+8*(move-0x78))return 0;
     const uint8_t *cursor=code+((int8_t)code[1]+2);
     unsigned calls=0;
     while(cursor<code){

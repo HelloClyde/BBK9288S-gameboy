@@ -9,6 +9,7 @@
 #endif
 #include "emulator.h"
 #include "ui.h"
+#include "keyboard.h"
 #include "runtime.c"
 #include "timing.h"
 #define LCD_MODE (*(volatile uint8_t *)0x00380200u)
@@ -47,10 +48,35 @@ static int touching,key_held,timer_active,picker_pending,picker_active;
 static MenuAction snapshot_pending;
 static int controls_valid;
 static uint8_t shown_controls;
+static int key_matrix_enabled;
+static KeyMatrix key_matrix;
+static uint32_t last_key_sample;
 
 #ifdef GB_UI_BENCHMARK
 #include "../tools/ui_benchmark.h"
 #endif
+
+static uint8_t read_key_matrix(void){
+    const volatile uint8_t *k5=(const volatile uint8_t *)0x000402c1u;
+    const volatile uint8_t *p0=(const volatile uint8_t *)0x000402d1u;
+    return matrix_gamepad_mask((*k5&0x0fu)|(*p0&0x30u));
+}
+
+static void poll_key_matrix(uint32_t now,unsigned interval){
+    if(!key_matrix_enabled||now-last_key_sample<interval)return;
+    last_key_sample=now;
+    physical_pressed=matrix_sample(&key_matrix,read_key_matrix());
+}
+
+static int firmware_keydown(uint8_t key){
+    const volatile uint8_t *states=(const volatile uint8_t *)0x0226816cu;
+    if(!key_matrix_enabled)return 0;
+    /* The keyboard state returned by the firmware's IAL GetKeyboardState
+     * uses indices 1–6 for the same inputs. Synthetic GUI events do not set it. */
+    for(unsigned i=0;i<sizeof(matrix_buttons);i++)
+        if(matrix_buttons[i]==key)return states[i+1]!=0;
+    return 0;
+}
 
 static uint32_t app_tick(void){
     SYSTIME time;
@@ -80,7 +106,8 @@ static void present(void){
 #else
     const uint8_t target_mode=0x12u;
 #endif
-    int controls_dirty=!controls_valid||shown_controls!=(uint8_t)(key_pressed|touch_pressed);
+    uint8_t pressed=game_controls();
+    int controls_dirty=!controls_valid||shown_controls!=pressed;
     int instant=tpDL_GUITable->CheckInstantPaint();
     int mode_changed=(mode&0x17u)!=target_mode;
     int force=paint_pending||mode_changed||!instant;
@@ -108,16 +135,12 @@ static void present(void){
     if(!instant)tpDL_GUITable->SetInstantPaint(TRUE);
     if(mode_changed)LCD_MODE=(uint8_t)((mode&~0x17u)|target_mode);
     if(ui_mode!=UI_PLAY){render_ui();controls_valid=0;}
+#ifndef GB_NEUTRAL_CONTROLS_CACHE
     else if(controls_dirty){
-#ifdef GB_NEUTRAL_CONTROLS_CACHE
-        uint8_t pressed=key_pressed|touch_pressed;
-        if(pressed)render_controls();
-        shown_controls=pressed;
-#else
-        render_controls();shown_controls=key_pressed|touch_pressed;
-#endif
+        render_controls();shown_controls=pressed;
         controls_valid=1;
     }
+#endif
     if(!playing){
         gb_copy_video_words((volatile gb_video_word_t *)LCD_VRAM,
                             (const gb_video_word_t *)frame,GB_VIDEO_FRAME_BYTES/4);
@@ -137,12 +160,11 @@ static void present(void){
         if(copy_controls){
 #ifdef GB_ENABLE_TWO_BIT_GAME
 #ifdef GB_NEUTRAL_CONTROLS_CACHE
-            if(!shown_controls)
-                gb_copy_video_words((volatile gb_video_word_t *)(LCD_VRAM+GB_VIDEO_GAME_BYTES),
-                                    neutral_controls,sizeof(neutral_controls)/sizeof(*neutral_controls));
-            else
+            copy_game_controls(LCD_VRAM+GB_VIDEO_GAME_BYTES,shown_controls,pressed,force||!controls_valid);
+            shown_controls=pressed;controls_valid=1;
+#else
+            copy_four_gray_controls(LCD_VRAM+GB_VIDEO_GAME_BYTES);
 #endif
-                copy_four_gray_controls(LCD_VRAM+GB_VIDEO_GAME_BYTES);
 #else
             gb_copy_video_words((volatile gb_video_word_t *)(LCD_VRAM+GB_VIDEO_GAME_BYTES),
                                 (const gb_video_word_t *)(frame+GB_VIDEO_GAME_UI_BYTES),
@@ -164,11 +186,14 @@ static void present(void){
     PROFILE_ADD(present_ticks,present_start);
 }
 static void resume_game(void){
-    if(!loaded)return;ui_mode=UI_PLAY;notice=NULL;key_pressed=touch_pressed=0;phase=0;
+    if(!loaded)return;ui_mode=UI_PLAY;notice=NULL;key_pressed=touch_pressed=physical_pressed=0;phase=0;
     last_clock=last_pump=last_yield=app_tick();pending_frames=0;paint_pending=1;
+    last_key_sample=last_clock;
 #ifdef GB_FINE_GAME_CLOCK
-    if(fine_game_clock)last_game_clock=gb_phase_tick();
+    if(fine_game_clock)last_key_sample=last_game_clock=gb_phase_tick();
 #endif
+    /* A key used to close the menu needs to be released before gameplay. */
+    if(key_matrix_enabled)matrix_reset(&key_matrix,read_key_matrix());
 #ifdef GB_PACED_LOOKAHEAD
     frame_ahead=fine_game_clock&&frame_active;
     frame_paced_output=0;
@@ -196,13 +221,26 @@ static void close_menu(void){
 
 #if defined(GB_NATIVE_IDLE_DECODE) && defined(GB_FINE_GAME_CLOCK)
 static void prime_idle_rom(void){
-    if(!fine_game_clock||!gb9288_native_prime_available())return;
+    if(!fine_game_clock)return;
+    unsigned priming=gb9288_native_prime_available();
+#ifdef GB_PACED_NATIVE_BLOCKS
+    if(!priming&&!gb_deferred_count)return;
+#else
+    if(!priming)return;
+#endif
     enum { SLICE_TICKS=12, GUARD_TICKS=32, SCAN_ADDRESSES=64 };
     uint32_t started=gb_phase_tick(),now=started;
     unsigned left=gb_fine_ticks_left(phase,started-last_game_clock);
     if(left<=GUARD_TICKS)return;
     unsigned budget=left-GUARD_TICKS,scanned=0;
     if(budget>SLICE_TICKS)budget=SLICE_TICKS;
+#ifdef GB_PACED_NATIVE_BLOCKS
+    if(gb_deferred_count){
+        gb9288_build_idle_block();
+        now=gb_phase_tick();
+        if(!priming||now-started>=budget)return;
+    }
+#endif
     do{
         unsigned count=SCAN_ADDRESSES-scanned;
         if(count>16)count=16;
@@ -405,7 +443,7 @@ static T_WORD window_proc(T_GUI_HWND w,T_WORD msg,T_GUI_WPARAM wp,T_GUI_LPARAM l
         if(msg==MSG_KEYUP){key_pressed&=(uint8_t)~k;return 0;}
         if(ui_mode==UI_PLAY){
             if(wp==SCANCODE_TAB||wp==SCANCODE_F1)pause_game();
-            else key_pressed|=k;
+            else if(wp==SCANCODE_Z||wp==SCANCODE_X||!firmware_keydown(k))key_pressed|=k;
             return 0;
         }
         if(ui_mode==UI_HOME){
@@ -422,7 +460,7 @@ static T_WORD window_proc(T_GUI_HWND w,T_WORD msg,T_GUI_WPARAM wp,T_GUI_LPARAM l
         }
         paint_pending=1;return 0;
     }
-    if(msg==MSG_KILLFOCUS){key_pressed=touch_pressed=0;touching=key_held=0;if(ui_mode==UI_PLAY)pause_game();return 0;}
+    if(msg==MSG_KILLFOCUS){key_pressed=touch_pressed=physical_pressed=0;touching=key_held=0;if(ui_mode==UI_PLAY)pause_game();return 0;}
     if(msg==MSG_LBUTTONDOWN||msg==MSG_LBUTTONUP||msg==MSG_MOUSEMOVE){
         x=(short)(lp&65535);y=(short)((unsigned)lp>>16);
         if(msg==MSG_LBUTTONUP){touch_pressed=0;touching=0;return 0;}
@@ -461,6 +499,10 @@ T_WORD App_Main(void){
     window=tpDL_GUITable->CreateMainWindow(&create);if(!window||window==HWND_INVALID)return -1;
     tpDL_GUITable->ShowStatusBarAndDesktop(FALSE,FALSE);tpDL_GUITable->ShowWindow(window,SW_SHOWNORMAL);
     tpDL_GUITable->SetActiveWindow(window);tpDL_GUITable->SetFocus(window);tpDL_GUITable->EnableKeyBoard();
+    /* The 20060802 keyboard driver scans these six active-low inputs.
+     * Confirm the GUI and IAL signatures before using the board registers. */
+    key_matrix_enabled=(uintptr_t)tpDL_GUITable->GetMessage==0x02037720u&&
+        *(const volatile uint32_t *)0x02380094u==0x02007a4au;
     tpDL_GUITable->EnableStandBy(FALSE);timer_active=tpDL_GUITable->SetTimer(window,1,1);
     if(!timer_active)quit_requested=1;
 #ifdef GB_FINE_GAME_CLOCK
@@ -471,7 +513,7 @@ T_WORD App_Main(void){
 #endif
     ui_mode=UI_HOME;paint_pending=1;present();last_clock=last_pump=last_yield=app_tick();
 #ifdef GB_NEUTRAL_CONTROLS_CACHE
-    prepare_neutral_controls();
+    prepare_game_controls();
 #endif
 #ifdef GB_UI_BENCHMARK
     if(!quit_requested)gb_ui_benchmark_start();
@@ -530,14 +572,18 @@ T_WORD App_Main(void){
 #ifdef GB_FINE_GAME_CLOCK
             if(fine_game_clock){
                 uint32_t game_clock=gb_phase_tick();
+                poll_key_matrix(game_clock,GB_FINE_CLOCK_HZ/200u);
                 due=gb_fine_frames_due(&phase,game_clock-last_game_clock);
                 last_game_clock=game_clock;
             }else
 #endif
+            {
+                poll_key_matrix(now,10u);
                 due=gb_frames_due(&phase,delta);
+            }
 #if defined(GB_ENABLE_PROFILE) && !defined(GB_HOST)
             if(profile_stage==0){
-                while(due--){if(!emulator_frame(key_pressed|touch_pressed)){pause_game();notice=emu_error;break;}}
+                while(due--){if(!emulator_frame(game_controls())){pause_game();notice=emu_error;break;}}
             }else
 #endif
             {
@@ -550,7 +596,7 @@ T_WORD App_Main(void){
 #endif
                 if(pending_frames>GB_UI_PENDING_FRAMES)pending_frames=GB_UI_PENDING_FRAMES;
                 int run_slice=frame_active||pending_frames;
-                uint8_t keys=key_pressed|touch_pressed;
+                uint8_t keys=game_controls();
 #ifdef GB_PACED_LOOKAHEAD
                 if(fine_game_clock&&!frame_active){
                     /* The completed game buffer is also the single display
@@ -579,6 +625,9 @@ T_WORD App_Main(void){
                 }
 #endif
                 if(run_slice){
+#ifdef GB_PACED_NATIVE_BLOCKS
+                    if(!frame_active)gb_block_late_frame=pending_frames>1;
+#endif
 #ifdef GB_PACED_LOOKAHEAD
                     if(!frame_active&&!frame_ahead)pending_frames--;
 #else

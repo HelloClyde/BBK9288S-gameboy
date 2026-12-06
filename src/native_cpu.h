@@ -53,7 +53,7 @@ static uintptr_t gb_native_fixed_pages[64] __attribute__((used));
 static const GbNativeDecoded *gb_native_banked_pages[
     (GB_NATIVE_PINNED_BANK_COUNT+1)*GB_NATIVE_BANK_PAGE_COUNT] __attribute__((used));
 #endif
-#if defined(GB_ENABLE_NATIVE_IDLE_DECODE) && defined(GB_NATIVE_PINNED_DECODE_PAGES) && !defined(GB_ENABLE_NATIVE_BLOCKS)
+#if defined(GB_ENABLE_NATIVE_IDLE_DECODE) && defined(GB_NATIVE_PINNED_DECODE_PAGES)
 #define GB_NATIVE_IDLE_DECODE 1
 enum { GB_NATIVE_FIXED_ROM_BYTES=0x4000 };
 static unsigned gb_native_prime_address;
@@ -71,8 +71,57 @@ static unsigned gb_native_prime_storage;
 #endif
 #endif
 static uint32_t gb_native_decode_hits,gb_native_decode_misses;
+#ifdef GB_NATIVE_MEMORY_POLL
+static inline unsigned gb9288_poll_jr(const uint8_t *code,unsigned length){
+    return (code[0]&0xf7)==0x20&&code[1]==(uint8_t)(0u-length);
+}
+
+static unsigned gb9288_memory_poll_length(const uint8_t *code,unsigned available){
+    if(available>=4&&code[0]==0xcb&&(code[1]&0xc7)==0x46&&gb9288_poll_jr(code+2,4))
+        return 4;
+    if(available<5||code[0]!=0xf0||code[1]<0x80||code[1]==0xff)return 0;
+    if((code[2]==0xa7||code[2]==0xb7)&&gb9288_poll_jr(code+3,5))return 5;
+    if(available<6||code[2]!=0xcb||(code[3]&0xc7)!=0x47||!gb9288_poll_jr(code+4,6))
+        return 0;
+    /* The second bit test can branch back to the same read. */
+    if(available>=10&&code[6]==0xcb&&(code[7]&0xc7)==0x47&&gb9288_poll_jr(code+8,10))
+        return 10;
+    return 6;
+}
+#endif
 #ifdef GB_NATIVE_STAT_WAIT
 static unsigned gb_native_stat_wait_seen;
+#endif
+#if defined(GB_NATIVE_MBC1_BANK) && defined(GB_NATIVE_MBC3_BANK)
+extern const uintptr_t gb9288_native_mapper_leaf_dispatch[3];
+
+/* Decode a fixed-bank setter that returns immediately, optionally recording
+ * the written value in ordinary work RAM. Both instructions stay mapped
+ * while the mapper updates the switched bank. */
+static unsigned gb9288_native_mapper_leaf(struct gb_s *g,GbNativeDecoded *entry){
+    unsigned target=entry->immediate,offset=target&4095;
+    if(target>=0x4000||offset>4090||is_demo)return 0;
+    unsigned mbc1=g->mbc==1&&g->num_rom_banks_mask<=31;
+    unsigned mbc3=g->mbc==3&&!g->cart_is_mbc3O;
+    if(!(mbc1||mbc3))return 0;
+    const uint8_t *page=read_map[target>>12];
+    if(!page||(g->gb_bootrom_read&&!g->hram_io[IO_BOOT]))return 0;
+    const uint8_t *code=page+offset;
+    unsigned packed=g->num_rom_banks_mask&127u;
+    unsigned kind;
+    if(code[0]==0x3e&&code[2]==0xea&&(code[4]&0xe0)==0x20&&code[5]==0xc9){
+        unsigned bank=code[1]&(mbc1?31u:127u);
+        kind=0;
+        packed=(code[1]<<8)|((bank?bank:1)&packed);
+    }else if(offset<=4089&&code[0]==0xea&&(code[2]&0xe0)==0x20&&
+            code[3]==0xea&&(code[5]&0xe0)==0xc0&&code[6]==0xc9){
+        kind=mbc1?1:2;
+        packed|=(code[4]|((unsigned)(code[5]&31)<<8))<<8;
+    }else return 0;
+    entry->handler=gb9288_native_mapper_leaf_dispatch[kind];
+    entry->immediate=packed;
+    return 1;
+}
 #endif
 typedef struct {
     struct cpu_registers_s *cpu;const uint8_t **pages;
@@ -94,6 +143,27 @@ typedef struct {
     uint32_t stat_origin;
 #endif
 } GbNativeCpuRequest;
+#if defined(GB_NATIVE_COUNTED_LOOPS) || defined(GB_NATIVE_MEMORY_POLL)
+/* These batch limits divide small unsigned clock and instruction budgets.
+ * A reciprocal rounded up yields the exact result or one above it. */
+static inline unsigned gb9288_native_batch_divide(unsigned value,unsigned divisor){
+#define reciprocal(n) (65536u+(n)-1)/(n)
+    static const uint16_t reciprocals[]={0,0,reciprocal(2),reciprocal(3),reciprocal(4),
+        reciprocal(5),reciprocal(6),reciprocal(7),reciprocal(8),reciprocal(9),reciprocal(10),
+        reciprocal(11),reciprocal(12),reciprocal(13),reciprocal(14),reciprocal(15),reciprocal(16),
+        reciprocal(17),reciprocal(18),reciprocal(19),reciprocal(20),reciprocal(21),reciprocal(22),
+        reciprocal(23),reciprocal(24),reciprocal(25),reciprocal(26),reciprocal(27),reciprocal(28),
+        reciprocal(29),reciprocal(30),reciprocal(31)};
+#undef reciprocal
+    if(divisor==1)return value;
+    if(value>65535u||divisor>=sizeof(reciprocals)/sizeof(reciprocals[0]))return value/divisor;
+    unsigned quotient=(value*reciprocals[divisor])>>16;
+    return quotient-(quotient*divisor>value);
+}
+#endif
+#ifdef GB_NATIVE_COUNTED_LOOPS
+#include "counted_loop.h"
+#endif
 typedef char GbNativeRequestOffsets[(offsetof(GbNativeCpuRequest,page)==44&&offsetof(GbNativeCpuRequest,decoded)==48&&offsetof(GbNativeCpuRequest,allow_fallback)==52&&offsetof(GbNativeCpuRequest,vram)==64)?1:-1];
 #ifdef GB_NATIVE_MAPPED_DECODE
 typedef char GbNativeMappedDecodeOffsets[(offsetof(GbNativeCpuRequest,switch_bank)==72&&
@@ -102,6 +172,9 @@ typedef char GbNativeMappedDecodeOffsets[(offsetof(GbNativeCpuRequest,switch_ban
 #endif
 #ifdef GB_NATIVE_MBC3_BANK
 typedef char GbNativeMbc3Offsets[(offsetof(GbNativeCpuRequest,g)==28&&offsetof(struct gb_s,selected_rom_bank)==36)?1:-1];
+#endif
+#ifdef GB_NATIVE_IME_CONTROL
+typedef char GbNativeImeLayout[(offsetof(GbNativeCpuRequest,g)==28&&offsetof(struct gb_s,mbc)==29)?1:-1];
 #endif
 #ifdef GB_NATIVE_IDLE_SWITCH_DECODE
 typedef char GbNativeSwitchPrimeOffsets[offsetof(GbNativeCpuRequest,prime_bank)==92?1:-1];
@@ -800,8 +873,60 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
 #endif
             if(i>=limit){entry->handler=gb9288_native_dispatch[0xd3];entry->immediate=0;}
             else{
+#ifdef GB_ENABLE_NATIVE_PLAIN_DECODE
+                if(!(classification&GB_DECODE_SPECIAL)){
+                    entry->handler=GB_NATIVE_OPCODE_DISPATCH[op];
+                    if(length>1){
+                        entry->immediate=source[i+1];
+                        if(length==3)entry->immediate|=(uint32_t)source[i+2]<<8;
+                    }
+#if defined(GB_ENABLE_SUPERINSTRUCTIONS) && !defined(GB_DISABLE_SUPERINSTRUCTIONS)
+                    if(classification&GB_DECODE_COMBINED)gb9288_native_super_try(g,source,page,i,limit,op,length);
+#endif
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_COUNTED_LOOPS
+                unsigned next=source[i+1];
+                if((op==0x19&&next==5)||(op==0x1a&&next==0xbe)||(op==0x70&&next==0x19)||
+                        (op==0x2e&&i+3<=limit&&source[i+2]==0xcb)||op==0x36||
+                        (op==0x79&&next==0xea)||(op==0x7d&&next==0xfe)||(op==0xc5&&next==6)||
+                        (op==0xd5&&next==0xcd)||(op==0xcd&&i+4<=limit&&source[i+3]==0x2c)){
+                    GbCountedLoop loop;
+                    if(gb9288_counted_decode(source+i,4096-mapped_offset-i,(pc&0xff00u)+i,&loop)){
+                        entry->handler=gb9288_native_counted_dispatch;
+                        entry->immediate=gb9288_counted_operand(&loop);
+                        if(loop.kind==GB_COUNTED_EMPTY_PAGES)entry->handler=gb9288_native_counted_precheck_dispatch[0];
+                        if(loop.kind==GB_COUNTED_BANKED_SLOTS)entry->handler=gb9288_native_counted_precheck_dispatch[1];
+                        goto decoded_instruction;
+                    }
+                }
+#endif
+#ifdef GB_NATIVE_MAP_BULK
+                if((op==0x0a||op==0x1a||op==0x22||op==0x2a)&&
+                        gb9288_bulk_kind(source+i,4096-mapped_offset-i)){
+                    entry->handler=gb9288_native_map_bulk_dispatch;
+                    entry->immediate=op;
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_MEMORY_POLL
+                /* Operands can cross a decoded page within the same ROM mapping. */
+                if((op==0xf0||op==0xcb)&&gb9288_memory_poll_length(source+i,4096-mapped_offset-i)){
+                    entry->handler=gb9288_native_memory_poll_dispatch;
+                    entry->immediate=op==0xf0?(uint32_t)(uintptr_t)(g->hram_io+source[i+1]):0;
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_SELF_WAIT
+                if(op==0x18&&i+2<=limit&&source[i+1]==0xfe){
+                    entry->handler=gb9288_native_self_wait_dispatch;
+                    goto decoded_instruction;
+                }
+#endif
 #ifdef GB_NATIVE_REPEAT_LOOP
-                if((op==0x18||(op&0xe7)==0x20)&&i+1<limit&&preloaded_rom&&preloaded_bytes>=rom_size&&
+                if((op==0x18||(op&0xe7)==0x20)&&i+1<limit&&(unsigned)(source[i+1]-128u)<=112&&
+                        preloaded_rom&&preloaded_bytes>=rom_size&&
                         gb_repeat_candidate(source+i,i)){
                     unsigned near=gb_native_near_indices[op];
                     entry->immediate=source[i+1];
@@ -813,10 +938,71 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
                 }
 #endif
                 unsigned kind=0;
+#ifdef GB_NATIVE_CONTROL_WRITES
+                if((op==0xe0||(op==0xea&&i+3<=limit&&source[i+2]==0xff))&&i+length<=limit){
+                    unsigned offset=source[i+1],which;
+                    if(offset==IO_LYC||offset==IO_IF||offset==IO_IE){
+                        which=offset==IO_LYC?0:offset==IO_IF?1:2;
+                        entry->handler=gb9288_native_control_write_dispatch[2*which+(op==0xea)];
+                        entry->immediate=offset|(op==0xea?0xff00u:0);
+                        goto decoded_instruction;
+                    }
+                }
+#endif
+#ifdef GB_NATIVE_ABSOLUTE_VRAM
+                if(op==0xea&&i+3<=limit&&(source[i+2]&0xe0)==0x80){
+                    entry->handler=gb9288_native_vram_absolute_dispatch;
+                    entry->immediate=source[i+1]|((unsigned)source[i+2]<<8);
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_DISPLAY_IO
+                if((op==0xe0||(op==0xea&&i+3<=limit&&source[i+2]==0xff))&&i+length<=limit&&
+                        (source[i+1]==IO_LCDC||(unsigned)(source[i+1]-IO_BGP)<=2)){
+                    entry->handler=gb9288_native_display_short_dispatch[op==0xea];
+                    entry->immediate=source[i+1]|(length<<8);
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_IME_CONTROL
+                if(op==0xf3||op==0xfb||op==0xd9){
+                    entry->handler=gb9288_native_ime_dispatch[op==0xf3?0:op==0xfb?1:2];
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_AUDIO_IO
+                if((op&0xe5u)==0xe0u&&gb_audio&&g==&gb){
+                    if(op==0xe2||op==0xf2){
+                        entry->handler=gb9288_native_audio_io_dispatch[4+(op==0xf2)];
+                        goto decoded_instruction;
+                    }
+                    if(((op==0xe0||op==0xf0)||((op==0xea||op==0xfa)&&i+3<=limit&&source[i+2]==0xff))&&
+                            i+length<=limit&&(unsigned)(source[i+1]-0x10u)<=0x2fu){
+                        entry->handler=gb9288_native_audio_io_dispatch[(op>=0xf0?2:0)+(op&8?1:0)];
+                        entry->immediate=source[i+1]|(length==3?0xff00u:0);
+                        goto decoded_instruction;
+                    }
+                }
+#endif
 #ifdef GB_NATIVE_STAT_WAIT
                 if(op==0xf0&&i+6<=limit&&source[i+1]==IO_STAT&&source[i+2]==0xe6&&
-                        source[i+3]==2&&source[i+4]==0x20&&source[i+5]==0xfa){
+                        (source[i+3]==2||source[i+3]==3)&&source[i+4]==0x20&&source[i+5]==0xfa){
                     entry->handler=gb9288_native_stat_wait_dispatch;
+                    entry->immediate=IO_STAT|((unsigned)source[i+3]<<8);
+                    gb_native_stat_wait_seen=1;
+                    goto decoded_instruction;
+                }
+#endif
+#ifdef GB_NATIVE_LCD_READ
+                if(op==0xf0&&i+6<=limit&&source[i+1]==IO_STAT&&source[i+2]==0xcb&&
+                        source[i+3]==0x4f&&source[i+4]==0x20&&source[i+5]==0xfa){
+                    entry->handler=gb9288_native_stat_bit_wait_dispatch;
+                    entry->immediate=IO_STAT;
+                    gb_native_stat_wait_seen=1;
+                    goto decoded_instruction;
+                }
+                if(op==0xf0&&i+2<=limit&&source[i+1]==IO_STAT){
+                    entry->handler=gb9288_native_lcd_read_dispatch[1];
                     entry->immediate=IO_STAT;
                     gb_native_stat_wait_seen=1;
                     goto decoded_instruction;
@@ -889,19 +1075,6 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
                         entry->immediate=code[2]|(uint32_t)g->num_rom_banks_mask<<8;
                         goto decoded_instruction;
                     }
-                }
-#endif
-#ifdef GB_ENABLE_NATIVE_PLAIN_DECODE
-                if(!(classification&GB_DECODE_SPECIAL)){
-                    entry->handler=GB_NATIVE_OPCODE_DISPATCH[op];
-                    if(length>1){
-                        entry->immediate=source[i+1];
-                        if(length==3)entry->immediate|=(uint32_t)source[i+2]<<8;
-                    }
-#if defined(GB_ENABLE_SUPERINSTRUCTIONS) && !defined(GB_DISABLE_SUPERINSTRUCTIONS)
-                    if(classification&GB_DECODE_COMBINED)gb9288_native_super_try(g,source,page,i,limit,op,length);
-#endif
-                    goto decoded_instruction;
                 }
 #endif
 #ifdef GB_NATIVE_CB_ARITHMETIC
@@ -1009,6 +1182,11 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
                 }
 #endif
 #endif
+#if defined(GB_NATIVE_MBC1_BANK) && defined(GB_NATIVE_MBC3_BANK)
+                if(op==0xcd&&pc<0x4000&&(pc&0xff00)+i+3<0x4000&&
+                        entry->handler==GB_NATIVE_OPCODE_DISPATCH[op]&&
+                        gb9288_native_mapper_leaf(g,entry))goto decoded_instruction;
+#endif
 #ifdef GB_NATIVE_SHIFT_SUBTRACT
                 if(op==0xea&&kind==4&&i+32<=limit&&source[i+3]==0xcb&&source[i+4]==0x15&&
                         gb9288_native_shift_subtract(source+i))
@@ -1027,12 +1205,32 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
                     entry->handler=gb9288_native_io_adds_copy_dispatch;
                 }
 #endif
+#ifdef GB_NATIVE_NEAR_CALL
+                if((op==0xcd||(op&0xe7)==0xc4)&&i+3<=limit&&
+                        entry->handler==GB_NATIVE_OPCODE_DISPATCH[op]&&
+                        (entry->immediate>>8)==(pc>>8)){
+                    unsigned slot=op==0xcd?0:1+((op>>3)&3);
+                    unsigned delta=(uint16_t)(((int)(entry->immediate&255)-(int)i)*8);
+                    entry->handler=gb9288_native_near_call_dispatch[slot];
+                    entry->immediate|=(uint32_t)delta<<16;
+                    goto decoded_instruction;
+                }
+#endif
 #ifdef GB_NATIVE_MBC3_BANK
                 /* A fixed-bank instruction stays in its decoded ROM after
                  * changing the switched bank. Uncached banks go through C. */
                 if(op==0xea&&!kind&&pc<0x4000&&(entry->immediate&0xe000)==0x2000&&
                    g->mbc==3&&!g->cart_is_mbc3O&&!is_demo){
                     entry->handler=gb9288_native_mbc3_bank_dispatch;
+                    entry->immediate=g->num_rom_banks_mask;
+                }
+#endif
+#ifdef GB_NATIVE_MBC1_BANK
+                /* Small MBC1 ROMs mask off the upper bank bits in both
+                 * banking modes, so only the five low bits can change. */
+                if(op==0xea&&!kind&&pc<0x4000&&(entry->immediate&0xe000)==0x2000&&
+                   g->mbc==1&&g->num_rom_banks_mask<=31&&!is_demo){
+                    entry->handler=gb9288_native_mbc1_bank_dispatch;
                     entry->immediate=g->num_rom_banks_mask;
                 }
 #endif
@@ -1070,7 +1268,7 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
 #endif
 #ifdef PEANUT_GB_BULK_TRANSFERS
                 /* The portable loop proves the current memory and event bounds. */
-                if(op==0x1a||op==0x22||op==0x2a||op==0xbd||op==0xd1){
+                if(op==0x0a||op==0x1a||op==0x22||op==0x2a||op==0xbd||op==0xd1){
                     unsigned bytes=4096-(((pc&0xff00)+i)&4095);
                     unsigned bulk=gb9288_bulk_kind(source+i,bytes);
 #ifdef GB_NATIVE_STACK_ROWS
@@ -1128,7 +1326,7 @@ static void gb9288_native_decode_at(GbNativeCpuRequest *request,unsigned pc,
         }
 #ifdef GB_ENABLE_LAZY_DECODE
 #ifdef GB_ENABLE_NATIVE_BLOCKS
-        if(compile)gb9288_block_install(source,page,start,limit,tag);
+        if(compile)gb9288_block_install(source,page,start,limit,tag,index,request->remaining!=0);
 #endif
     }
 #else
@@ -1303,6 +1501,8 @@ static void gb9288_native_start_draw(GbNativeCpuRequest *request){
     if(g->timer_pending>=first||g->timer_next!=first-g->timer_pending)return;
 #ifdef PEANUT_GB_TIMER_OVERFLOW_BATCH
     end=__gb_limit_peripheral(g,end);
+#else
+    end=__gb_limit_lyc(g,end);
 #endif
     if(first>=end)return;
     request->draw_cutoff=end-first;
@@ -1318,6 +1518,8 @@ static __attribute__((noinline)) void gb9288_native_flush_draw(struct gb_s *g,un
     unsigned elapsed=g->timer_pending+cycles,end=(LCD_HEIGHT-line)*LCD_LINE_CYCLES-count;
 #ifdef PEANUT_GB_TIMER_OVERFLOW_BATCH
     end=__gb_limit_peripheral(g,end);
+#else
+    end=__gb_limit_lyc(g,end);
 #endif
     if(elapsed<end){
         gb9288_advance_visible_lines(g,line,count,elapsed);
@@ -1433,7 +1635,7 @@ static unsigned gb9288_native_bulk_ram(GbNativeCpuRequest *request){
     struct gb_s *g=request->g;
     if(g->gb_halt||(g->gb_ime&&(g->hram_io[IO_IF]&g->hram_io[IO_IE]&ANY_INTR)))return 0;
     unsigned deadline=request->deadline-request->cycles,elapsed;
-    unsigned steps=gb9288_bulk_before_event(g,r,(uint16_t)pc,request->remaining,deadline,1,&elapsed);
+    unsigned steps=gb9288_bulk_before_event(g,r,(uint16_t)pc,request->remaining,deadline,GB_BULK_RAM_ONLY,&elapsed);
     if(!steps&&(op==0x22||op==0x36)&&(r->hl.reg<0x8000||r->hl.reg>=0xa000))
         steps=gb9288_fill_before_event(g,r,(uint16_t)pc,op,request->remaining,deadline,1,&elapsed);
     if(!steps)return 0;
@@ -1451,12 +1653,67 @@ static inline unsigned gb9288_native_in_hram(const struct gb_s *g){
     return (unsigned)g->cpu_reg.pc.reg-0xff80u<0x7fu;
 }
 
+#if defined(GB_ENABLE_NATIVE_HRAM_DMA) && defined(PEANUT_GB_MAPPED_OAM_DMA)
+#define GB_NATIVE_HRAM_DMA 1
+/* A DMA, delay and return sequence can run as one unit when the full
+ * sequence fits before the next event and its stack is mapped WRAM. */
+static unsigned gb9288_native_hram_dma(struct gb_s *g,unsigned budget){
+    struct cpu_registers_s *r=&g->cpu_reg;
+    unsigned pc=r->pc.reg&255,sp=r->sp.reg;
+    const uint8_t *code=g->hram_io+pc;
+    unsigned leading=code[0]==0x3e?2:0;
+    if(pc+8+leading>255||(g->gb_ime&&(g->hram_io[IO_IF]&g->hram_io[IO_IE]&ANY_INTR)))return 0;
+    const uint8_t *stack;
+    if(sp>=0xff80&&sp<=0xfffd)stack=g->hram_io+(sp&255);
+    else if(sp>=0xc000&&sp<0xfdff&&(sp&8191)!=8191)stack=g->wram+(sp&8191);
+    else return 0;
+    const uint8_t *dma=code+leading;
+    if(dma[0]!=0xe0||dma[1]!=IO_DMA||dma[2]!=0x3e||dma[4]!=0x3d||
+            dma[5]!=0x20||dma[6]!=0xfd||dma[7]!=0xc9)return 0;
+    unsigned source=leading?code[1]:r->a;
+    if(!read_map[source>>4])return 0;
+    unsigned count=dma[3]?dma[3]:256;
+    unsigned steps=3+!!leading+2*count,clocks=32+4*leading+16*count;
+    if(steps>budget||clocks>=g->timer_next)return 0;
+
+    if(leading){g->timer_pending+=8;g->timer_next-=8;clocks-=8;}
+    __gb_write(g,0xff46,(uint8_t)source);
+    r->pc.reg=(uint16_t)(stack[0]|(unsigned)stack[1]<<8);
+    r->sp.reg=(uint16_t)(sp+2);
+    r->a=0;r->f.reg=(uint8_t)((r->f.reg&31)|192);
+    g->timer_pending+=clocks;g->timer_next-=clocks;
+    return steps;
+}
+#endif
+
 static __attribute__((noinline)) unsigned gb9288_native_run_hram(struct gb_s *g,unsigned budget){
     unsigned steps=0;
-    do{steps+=__gb_run_cpu_cold(g,budget-steps);}
+    do{
+#ifdef GB_NATIVE_HRAM_DMA
+        unsigned dma=gb9288_native_hram_dma(g,budget-steps);
+        if(dma){steps+=dma;continue;}
+#endif
+        steps+=__gb_run_cpu_cold(g,budget-steps);
+    }
     while(steps<budget&&!g->gb_frame&&!g->cpu_error&&gb9288_native_in_hram(g));
     return steps;
 }
+#if defined(GB_NATIVE_REPEAT_LOOP) || defined(GB_NATIVE_MEMORY_POLL) || defined(GB_NATIVE_COUNTED_LOOPS) || defined(GB_NATIVE_AUDIO_IO) || defined(GB_NATIVE_DISPLAY_IO) || defined(GB_NATIVE_MAP_BULK)
+static inline void gb9288_native_spend_loop(GbNativeCpuRequest *request,unsigned steps,unsigned clocks){
+    unsigned elapsed=request->cycles+clocks;
+#ifdef GB_NATIVE_DEFERRED_DRAW
+    if(request->draw_cutoff)request->draw_elapsed+=elapsed;
+    else
+#endif
+    {
+        request->g->timer_pending+=elapsed;
+        request->g->timer_next-=elapsed;
+    }
+    request->deadline-=elapsed;
+    request->cycles=0;
+    request->remaining-=steps;
+}
+#endif
 #ifdef GB_NATIVE_REPEAT_LOOP
 static void gb9288_native_cold_bridge(GbNativeCpuRequest *request);
 static inline void gb9288_repeat_use_near_branch(GbNativeCpuRequest *request,unsigned pc,unsigned op){
@@ -1477,11 +1734,12 @@ static __attribute__((used,noinline)) void gb9288_native_repeat_bridge(GbNativeC
     unsigned steps=1,clocks=12,repeats=0;
     if(g==&gb&&!(g->gb_bootrom_read&&!g->hram_io[IO_BOOT])){
         unsigned key=1+pc+((unsigned)(pc>=0x4000?g->selected_rom_bank:0)<<16);
-        GbRepeatCache *cached=gb_repeat_cache+(((pc>>4)^(pc>>8)^(key>>16))&(GB_REPEAT_LOOPS-1));
+        GbRepeatCache *cached=gb_repeat_cache+(((pc>>1)^(pc>>6)^(pc>>11)^(key>>16))&(GB_REPEAT_LOOPS-1));
         if(cached->key!=key){
             cached->key=key;
             cached->retry_frame=frame_count;
-            cached->failures=cached->unsupported=0;
+            cached->seen_frame=frame_count-1;
+            cached->failures=cached->unsupported=cached->changing_states=0;
             cached->loop.steps=0;
         }
         GbRepeatLoop *loop=&cached->loop;
@@ -1491,6 +1749,19 @@ static __attribute__((used,noinline)) void gb9288_native_repeat_bridge(GbNativeC
             repeats=time<budget?time:budget;
         }else if(request->remaining>=GB_REPEAT_STEPS&&window>24u*GB_REPEAT_STEPS&&
                 (int32_t)(frame_count-cached->retry_frame)>=0){
+            /* Counted loops and ordinary backward branches often change a
+             * register every iteration. Observe only after the same CPU
+             * state comes back to this branch within one frame. */
+            if(cached->seen_frame!=frame_count||memcmp(&cached->seen_cpu,&g->cpu_reg,sizeof(g->cpu_reg))){
+                if(cached->seen_frame!=frame_count)cached->changing_states=0;
+                else if(!loop->steps&&++cached->changing_states==16){
+                    cached->unsupported=1;
+                    gb9288_repeat_use_near_branch(request,pc,code[0]);
+                }
+                cached->seen_frame=frame_count;
+                cached->seen_cpu=g->cpu_reg;
+                goto ordinary_branch;
+            }
             cached->retry_frame=frame_count+1;
             gb9288_native_commit_clock(request);
             GbRepeatLoop sample;
@@ -1519,16 +1790,73 @@ static __attribute__((used,noinline)) void gb9288_native_repeat_bridge(GbNativeC
             gb_repeat_iterations+=repeats;
         }
     }
+ordinary_branch:
     if(!repeats)request->cpu->pc.reg=(uint16_t)(pc+2+(int8_t)code[1]);
-    unsigned elapsed=request->cycles+clocks;
-#ifdef GB_NATIVE_DEFERRED_DRAW
-    if(request->draw_cutoff)request->draw_elapsed+=elapsed;
-    else
+    gb9288_native_spend_loop(request,steps,clocks);
+}
 #endif
-    {g->timer_pending+=elapsed;g->timer_next-=elapsed;}
-    request->deadline-=elapsed;
-    request->cycles=0;
-    request->remaining-=steps;
+#ifdef GB_NATIVE_MEMORY_POLL
+static inline unsigned gb9288_memory_poll_bit(unsigned value,unsigned cb){
+    return value&(1u<<((cb>>3)&7));
+}
+
+/* Keep the repeated reads and branches within one peripheral deadline.
+ * Only the CPU can change these RAM bytes, and the loop itself only reads. */
+static unsigned gb9288_native_memory_poll(GbNativeCpuRequest *request,unsigned *elapsed){
+    struct gb_s *g=request->g;
+    struct cpu_registers_s *r=request->cpu;
+    unsigned pc=r->pc.reg;
+    const uint8_t *page=read_map[pc>>12];
+    if(!page||pc>=0x8000||request->cycles>=request->deadline||
+            (g->gb_bootrom_read&&!g->hram_io[IO_BOOT]))return 0;
+    const uint8_t *code=page+(pc&4095);
+    unsigned length=gb9288_memory_poll_length(code,4096-(pc&4095));
+    if(!length)return 0;
+
+    unsigned value,test,flags=r->f.reg&15,steps=3,cycles;
+    if(length==4){
+        unsigned address=r->hl.reg;
+        if(address>=0xc000&&address<0xfe00)value=g->wram[address&8191];
+        else if(address>=0xff80&&address<0xffff)value=g->hram_io[address&255];
+        else return 0;
+        test=gb9288_memory_poll_bit(value,code[1]);
+        flags|=(r->f.reg&16)|32;
+        steps=2;
+        cycles=20;
+    }else{
+        value=g->hram_io[code[1]];
+        if(length==5){
+            test=value;
+            if(code[2]==0xa7)flags|=32;
+            cycles=24;
+        }else{
+            test=gb9288_memory_poll_bit(value,code[3]);
+            flags|=(r->f.reg&16)|32;
+            cycles=28;
+            if(length==10){
+                if((!test)==(code[4]==0x28))length=6;
+                else{
+                    test=gb9288_memory_poll_bit(value,code[7]);
+                    steps=5;
+                    cycles=44;
+                }
+            }
+        }
+    }
+    unsigned taken=(!test)==(code[length-2]==0x28);
+    cycles+=taken*4;
+    unsigned window=request->deadline-request->cycles;
+    if(window<=cycles||request->remaining<steps)return 0;
+    unsigned count=1;
+    if(taken){
+        count=gb9288_native_batch_divide((window-1)>>2,cycles>>2);
+        if(count*steps>request->remaining)count=gb9288_native_batch_divide(request->remaining,steps);
+    }
+    if(code[0]==0xf0)r->a=(uint8_t)value;
+    r->f.reg=(uint8_t)(flags|(!test?128:0));
+    if(!taken)r->pc.reg=(uint16_t)(pc+length);
+    *elapsed=count*cycles;
+    return count*steps;
 }
 #endif
 static __attribute__((used,noinline)) void gb9288_native_cold_bridge(GbNativeCpuRequest *request){
@@ -1571,6 +1899,106 @@ static __attribute__((used,noinline)) void gb9288_native_cold_bridge(GbNativeCpu
     gb9288_native_set_deadline(request);
     gb9288_native_resume(request);
 }
+#ifdef GB_NATIVE_DISPLAY_IO
+static __attribute__((used,noinline)) unsigned gb9288_native_display_byte(struct gb_s *g,
+        unsigned offset,unsigned value){
+    if(offset==IO_LCDC){
+        if((g->hram_io[IO_LCDC]^value)&LCDC_ENABLE)return 0;
+        g->hram_io[IO_LCDC]=(uint8_t)value;
+        return 1;
+    }
+    g->hram_io[offset]=(uint8_t)value;
+    uint8_t *palette=offset==IO_BGP?g->display.bg_palette:g->display.sp_palette+(offset-IO_OBP0)*4;
+    for(unsigned i=0;i<4;i++,value>>=2)palette[i]=(uint8_t)(value&3u);
+    return 1;
+}
+
+static __attribute__((used,noinline)) void gb9288_native_display_io_bridge(GbNativeCpuRequest *request){
+    struct gb_s *g=request->g;
+    struct cpu_registers_s *r=request->cpu;
+    unsigned pc=r->pc.reg,operand=request->decoded[pc&255].immediate;
+    unsigned offset=operand&255,length=operand>>8,clocks=4+4*length;
+    if(request->cycles>=request->deadline||request->deadline-request->cycles<=clocks||
+            (offset==IO_LCDC&&((g->hram_io[IO_LCDC]^r->a)&LCDC_ENABLE))){
+        gb9288_native_cold_bridge(request);
+        return;
+    }
+    unsigned settle=request->draw_cutoff&&request->deadline-request->cycles<=request->draw_cutoff;
+    if(settle)gb9288_native_commit_clock(request);
+    __gb_write(g,(uint16_t)(0xff00u|offset),r->a);
+    r->pc.reg=(uint16_t)(pc+length);
+    if(settle){
+        g->timer_pending+=clocks;
+        if(g->timer_next<=clocks)__gb_sync_timers(g);
+        else g->timer_next-=clocks;
+        request->remaining--;
+        request->stop=g->gb_frame||g->cpu_error;
+        request->cold=g->gb_halt||(g->gb_ime&&(g->hram_io[IO_IF]&g->hram_io[IO_IE]&ANY_INTR));
+        gb9288_native_set_deadline(request);
+    }else gb9288_native_spend_loop(request,1,clocks);
+    gb9288_native_resume(request);
+}
+#endif
+#ifdef GB_NATIVE_AUDIO_IO
+/* Audio registers can observe the current sample time without drawing or
+ * changing the CPU's upcoming LCD, timer and serial deadlines. */
+static __attribute__((used,noinline)) unsigned gb9288_native_audio_value_bridge(struct gb_s *g,
+        unsigned operation,unsigned value,uint32_t elapsed){
+    if(!gb9288_audio_enabled(g))return 256;
+    unsigned offset=operation&255;
+    if(operation&256u)gb_audio_write_at(g,offset,value,gb_audio_time(g)+elapsed);
+    else{
+        if(offset==0x26)gb_audio_render_at(g,gb_audio_time(g)+elapsed);
+        value=gb_apu_read(&gb_audio->apu,g->hram_io,offset);
+    }
+    return value;
+}
+#endif
+#ifdef GB_NATIVE_MEMORY_POLL
+static __attribute__((used,noinline)) uintptr_t gb9288_native_memory_poll_bridge(GbNativeCpuRequest *request){
+    unsigned pc=request->cpu->pc.reg;
+    unsigned elapsed,steps=gb9288_native_memory_poll(request,&elapsed);
+    if(!steps){
+        const uint8_t *code=read_map[pc>>12]+(pc&4095);
+        return code[0]==0xcb?gb9288_native_cb_dispatch[code[1]]:gb9288_native_pointer_dispatch[0];
+    }
+    gb9288_native_spend_loop(request,steps,elapsed);
+    if((pc^request->cpu->pc.reg)>=256)gb9288_native_resume(request);
+    return 0;
+}
+#endif
+#ifdef GB_NATIVE_COUNTED_LOOPS
+static __attribute__((used,noinline)) uintptr_t gb9288_native_counted_bridge(GbNativeCpuRequest *request){
+    unsigned pc=request->cpu->pc.reg;
+    unsigned elapsed,steps=gb9288_counted_run(request,&elapsed);
+    if(!steps){
+        return gb9288_native_dispatch[read_map[pc>>12][pc&4095]];
+    }
+    gb9288_native_spend_loop(request,steps,elapsed);
+    if((pc^request->cpu->pc.reg)>=256)gb9288_native_resume(request);
+    return 0;
+}
+#endif
+#ifdef GB_NATIVE_MAP_BULK
+/* Restrict video writes to the interval before the first pending draw.
+ * Side-effect-free RAM transfers can use the full native event window. */
+static __attribute__((used,noinline)) uintptr_t gb9288_native_map_bulk_bridge(GbNativeCpuRequest *request){
+    struct cpu_registers_s *r=request->cpu;
+    unsigned pc=r->pc.reg,op=request->decoded[pc&255].immediate;
+    unsigned dest=op==0x2a?r->de.reg:r->hl.reg;
+    unsigned cutoff=dest>=0x8000&&dest<0xa000?request->draw_cutoff:0;
+    unsigned remain=request->deadline-request->cycles;
+    if(request->cycles>=request->deadline||remain<=cutoff)
+        return gb9288_native_dispatch[op];
+    unsigned elapsed;
+    unsigned steps=gb9288_bulk_before_event(request->g,r,(uint16_t)pc,request->remaining,remain-cutoff,
+            GB_BULK_BEFORE_DRAW,&elapsed);
+    if(!steps)return gb9288_native_dispatch[op];
+    gb9288_native_spend_loop(request,steps,elapsed);
+    if((pc^r->pc.reg)>=256)gb9288_native_resume(request);
+    return 0;
+}
+#endif
 static __attribute__((used,noinline)) void gb9288_native_decode_bridge(GbNativeCpuRequest *request){
 #ifdef GB_NATIVE_DEFERRED_DRAW
     if(request->draw_cutoff){
@@ -1599,7 +2027,7 @@ static unsigned gb9288_native_draw_event(struct gb_s *g){
         if(count<LCD_LINE_CYCLES+LCD_MODE2_OAM_SCAN_END||line>=LCD_HEIGHT-1)return 0;
         count-=LCD_LINE_CYCLES;
         line++;
-        stat=(stat&~STAT_LYC_COINC)|(line==g->hram_io[IO_LYC]?STAT_LYC_COINC:0);
+        stat=__gb_visible_lyc(g,stat,line-1,line);
     }
     if(count<LCD_MODE2_OAM_SCAN_END||count>=LCD_LINE_CYCLES)return 0;
     __gb_idle_clock(g,pending);
@@ -1608,11 +2036,12 @@ static unsigned gb9288_native_draw_event(struct gb_s *g){
     g->hram_io[IO_LY]=(uint8_t)line;
     g->hram_io[IO_STAT]=(uint8_t)((stat&~STAT_MODE)|__gb_visible_mode(count));
     __gb_draw_line(g);
-    g->timer_next=LCD_LINE_CYCLES-count+(line<LCD_HEIGHT-1?LCD_MODE2_OAM_SCAN_END:0);
+    g->timer_next=__gb_limit_lyc(g,LCD_LINE_CYCLES-count+
+        (line<LCD_HEIGHT-1?LCD_MODE2_OAM_SCAN_END:0));
     return 1;
 }
 #endif
-static __attribute__((used,noinline)) void gb9288_native_event_bridge(GbNativeCpuRequest *request){
+static inline __attribute__((always_inline)) void gb9288_native_advance_event(GbNativeCpuRequest *request){
     struct gb_s *g=request->g;
     if(!gb9288_native_commit_clock(request)){
 #ifdef GB_NATIVE_DRAW_EVENT
@@ -1624,6 +2053,44 @@ static __attribute__((used,noinline)) void gb9288_native_event_bridge(GbNativeCp
     request->stop=g->gb_frame||g->cpu_error;
     request->cold=g->gb_halt||(g->gb_ime&&(g->hram_io[IO_IF]&g->hram_io[IO_IE]&ANY_INTR));
     gb9288_native_set_deadline(request);
+}
+
+static __attribute__((used,noinline)) void gb9288_native_event_bridge(GbNativeCpuRequest *request){
+    gb9288_native_advance_event(request);
     gb9288_native_resume(request);
 }
+
+#ifdef GB_NATIVE_RESIDENT_EVENTS
+static __attribute__((used,noinline)) unsigned gb9288_native_linear_event_bridge(GbNativeCpuRequest *request){
+    struct gb_s *g=request->g;
+    /* The built-in timer and renderer leave CPU registers and ROM mapping
+     * alone. External callbacks may inspect them, so expose the full state. */
+    if(g->gb_serial_tx||g->gb_serial_rx||
+            (g->display.lcd_draw_line&&g->display.lcd_draw_line!=draw_line))return 2;
+    gb9288_native_advance_event(request);
+    return request->stop||request->cold;
+}
+#ifdef GB_NATIVE_CONTROL_WRITES
+static __attribute__((used,noinline)) unsigned gb9288_native_lyc_write_bridge(
+        GbNativeCpuRequest *request,unsigned value,unsigned clocks){
+#ifdef PEANUT_GB_LCD_EVENT_BATCH
+    struct gb_s *g=request->g;
+    if(g->gb_serial_tx||g->gb_serial_rx||
+            (g->display.lcd_draw_line&&g->display.lcd_draw_line!=draw_line))return 2;
+    gb9288_native_commit_clock(request);
+    /* The ordinary LYC write settles prior clocks and invalidates the
+     * current deadline. Charge this instruction under the new setting. */
+    __gb_write(g,0xff45,(uint8_t)value);
+    __gb_advance_timers(g,clocks);
+    request->remaining--;
+    request->stop=g->gb_frame||g->cpu_error;
+    request->cold=g->gb_halt||(g->gb_ime&&(g->hram_io[IO_IF]&g->hram_io[IO_IE]&ANY_INTR));
+    gb9288_native_set_deadline(request);
+    return request->stop||request->cold;
+#else
+    (void)request;(void)value;(void)clocks;return 2;
+#endif
+}
+#endif
+#endif
 #endif

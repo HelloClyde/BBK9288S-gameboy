@@ -19,6 +19,65 @@ static unsigned bare_read(void *out,unsigned count,IoFile *f){
 #include "../tools/checkpoint.h"
 volatile struct {unsigned magic,scene,frames,steps,state,image,misses,fault,before;} native_core_result;
 unsigned native_alu_check(void){return alu_reference_check();}
+#if defined(GB_ENABLE_NATIVE_APU_MIX) && defined(GB_ENABLE_AUDIO)
+static __attribute__((noinline)) int16_t reference_apu_mix_sample(GbApu *apu,unsigned voices){
+    for(unsigned channel=0;channel<3;channel++)apu->voice[channel].phase+=apu->voice[channel].step;
+    int mix=apu->pulse_level[0][apu->voice[0].phase>>29]+
+        apu->pulse_level[1][apu->voice[1].phase>>29]+apu->wave_level[apu->voice[2].phase>>27];
+    if(voices==4){
+        GbApuVoice *voice=apu->voice+3;
+        unsigned phase=voice->phase+voice->step,noise=apu->noise;
+        while(phase>=65536u){
+            phase-=65536u;
+            unsigned feedback=(noise^(noise>>1))&1u;
+            noise=(noise>>1)|(feedback<<14);
+        }
+        voice->phase=phase;
+        apu->noise=(uint16_t)noise;
+        const int levels[]={voice->high,voice->low};
+        mix+=levels[noise&1u];
+    }
+    mix-=apu->dc>>9;
+    apu->dc+=mix;
+    return (int16_t)(mix*16);
+}
+unsigned native_apu_mix_check(void){
+    for(unsigned voices=3;voices<=4;voices++){
+        for(unsigned clocks=0;clocks<=14;clocks++){
+            for(unsigned count=1;count<=GB_APU_BATCH_MAX;count++){
+                static GbApu expected,actual;
+                static int16_t expected_pcm[GB_APU_BATCH_MAX],actual_pcm[GB_APU_BATCH_MAX];
+                memset(&expected,0,sizeof(expected));
+                for(unsigned channel=0;channel<3;channel++){
+                    expected.voice[channel].phase=0xf102a14bu+(channel+count)*0x08f30121u;
+                    expected.voice[channel].step=0x12631273u*(channel+1);
+                }
+                for(unsigned i=0;i<8;i++){
+                    expected.pulse_level[0][i]=(int16_t)((int)i*25-131);
+                    expected.pulse_level[1][i]=(int16_t)(67-(int)i*16);
+                }
+                for(unsigned i=0;i<32;i++)expected.wave_level[i]=(int16_t)(112-(int)i*7);
+                expected.voice[3].phase=0xf488u-257u*count;
+                expected.voice[3].step=(clocks<<16)|(clocks<14?0x3123u:0);
+                expected.voice[3].low=-225;
+                expected.voice[3].high=105;
+                expected.noise=(uint16_t)(0x175u+clocks*913u+count*991u);
+                expected.dc=(int32_t)count*14797-111629;
+                memcpy(&actual,&expected,sizeof(actual));
+                for(unsigned i=0;i<count;i++)expected_pcm[i]=reference_apu_mix_sample(&expected,voices);
+                if(voices==3)gb_apu_three_native(&actual,actual_pcm,count);
+                else gb_apu_four_native(&actual,actual_pcm,count);
+                unsigned fixture=(voices<<12)|(clocks<<6)|count;
+                if(memcmp(actual_pcm,expected_pcm,count*sizeof(*actual_pcm)))return fixture;
+                if(actual.dc!=expected.dc||actual.noise!=expected.noise)return 0x10000u|fixture;
+                for(unsigned channel=0;channel<4;channel++)
+                    if(actual.voice[channel].phase!=expected.voice[channel].phase)return 0x20000u|fixture;
+            }
+        }
+    }
+    return 0x5a17;
+}
+#endif
 #if defined(GB_ENABLE_NATIVE_DECODE_PAGE_FILL) && defined(GB_ENABLE_NATIVE_PLAIN_DECODE) && defined(GB_ENABLE_LAZY_DECODE)
 unsigned native_decode_page_fill_check(void){
     GbNativeDecoded slots[GB_NATIVE_DECODE_ENTRIES+2];
@@ -55,6 +114,12 @@ unsigned native_bg_pair_palette_check(void){
 #endif
 #if defined(GB_ENABLE_NATIVE_TWO_PIXEL_COPY) && defined(GB_ENABLE_TWO_BIT_GAME) && defined(PEANUT_GB_PACKED_LCD)
 unsigned native_two_pixel_copy_check(void){
+    static void (*const copy[16])(gb_video_word_t *,const gb_video_word_t *,unsigned)={
+        NULL,packed_copy2_1,packed_copy2_2,packed_copy2_3,
+        NULL,packed_copy2_5,packed_copy2_6,packed_copy2_7,
+        NULL,packed_copy2_9,packed_copy2_10,packed_copy2_11,
+        NULL,packed_copy2_13,packed_copy2_14,packed_copy2_15
+    };
     gb_video_word_t source[18],output[18];
     const uint8_t *input=(const uint8_t *)(source+1);
     uint8_t *pixels=(uint8_t *)(output+1);
@@ -64,13 +129,15 @@ unsigned native_two_pixel_copy_check(void){
             random=random*1664525u+1013904223u;
             source[i]=random;
         }
-        for(unsigned words=0;words<=16;words++){
+        for(unsigned phase=1;phase<16;phase++)if(copy[phase])for(unsigned words=0;words<=16;words++){
+            unsigned shift=(phase&3)*2,byte=phase/4;
             memset(output,0xa6,sizeof(output));
-            packed_copy2_2(output+1,source+1,words);
+            copy[phase](output+1,source+1,words);
             if(output[0]!=0xa6a6a6a6u)return 1;
             for(unsigned i=0;i<words*4;i++)
-                if(pixels[i]!=(uint8_t)((input[i]<<4)|(input[i+1]>>4)))return 0x100+words;
-            for(unsigned i=words*4;i<17*4;i++)if(pixels[i]!=0xa6)return 0x200+words;
+                if(pixels[i]!=(uint8_t)((input[i+byte]<<shift)|(input[i+byte+1]>>(8-shift))))
+                    return 0x100+phase*32+words;
+            for(unsigned i=words*4;i<17*4;i++)if(pixels[i]!=0xa6)return 0x400+phase*32+words;
         }
     }
     return 0x5a17;
@@ -184,14 +251,14 @@ unsigned native_publish_buffer_check(void){
     for(unsigned y=0;y<LCD_HEIGHT;y++){
         memset(complete_frame+y*GB_VIDEO_GAME_PITCH,(uint8_t)(17+y),GB_VIDEO_GAME_PITCH);
         memset(render_frame+y*GB_VIDEO_GAME_PITCH,(uint8_t)(33+y),GB_VIDEO_GAME_PITCH);
-        if(y>=23&&y<38)render_written[y]=1;
+        if(y>=23&&y<104)render_written[y]=1;
     }
     render_written[0]=render_written[LCD_HEIGHT-1]=1;
     packed_frame_dirty=1;
     publish_line(LCD_HEIGHT-1);
     if(presented_buffer!=frame_storage||render_buffer!=frame_storage+1||rendered_frame_count!=1)return 0x100;
     for(unsigned y=0;y<LCD_HEIGHT;y++){
-        unsigned written=y==0||y==LCD_HEIGHT-1||(y>=23&&y<38);
+        unsigned written=y==0||y==LCD_HEIGHT-1||(y>=23&&y<104);
         for(unsigned i=0;i<GB_VIDEO_GAME_PITCH;i++)
             if(complete_frame[y*GB_VIDEO_GAME_PITCH+i]!=(uint8_t)((written?33:17)+y))return 0x200+y;
         if(render_written[y])return 0x300+y;
@@ -204,10 +271,19 @@ unsigned native_publish_buffer_check(void){
     render_written[line]=1;
     packed_frame_dirty=1;
     publish_line(LCD_HEIGHT-1);
-    if(presented_buffer!=frame_storage+1||rendered_frame_count!=2||complete_frame[offset+3]!=0xff)return 0x500;
+    if(rendered_frame_count!=2||complete_frame[offset+3]!=0xff)return 0x500;
+#ifdef GB_DIRTY_LCD_ROWS
+    if(presented_buffer!=frame_storage||!complete_pixels_dirty)return 0x503;
+    for(unsigned y=0;y<LCD_HEIGHT;y++)if((*completed_rows)[y]!=(y==line))return 0x504;
+#else
+    if(presented_buffer!=frame_storage+1)return 0x503;
+#endif
     if(complete_frame[offset+2]!=61||complete_frame[26*GB_VIDEO_GAME_PITCH]!=59)return 0x501;
     publish_line(LCD_HEIGHT-1);
-    if(presented_buffer!=frame_storage+1||rendered_frame_count!=3)return 0x502;
+    if(rendered_frame_count!=3||complete_frame[offset+3]!=0xff)return 0x502;
+#ifdef GB_DIRTY_LCD_ROWS
+    if(complete_pixels_dirty)return 0x505;
+#endif
     return 0x5a17;
 }
 #endif
@@ -1292,7 +1368,96 @@ unsigned native_shift_subtract_check(void){
     return 0x5a17;
 }
 #endif
+#ifdef GB_NATIVE_MBC1_BANK
+unsigned native_mbc1_bank_check(void){
+    if(native_core_prepare(0))return 1;
+    static const uint8_t code[]={0xea,0x10,0x30,0xc3,0x00,0x42};
+    memcpy(gb.vram+0x200,code,sizeof(code));
+    read_map[2]=gb.vram;
+    gb.mbc=1;gb.num_rom_banks_mask=3;
+    gb.hram_io[IO_LCDC]=gb.hram_io[IO_TAC]=gb.hram_io[IO_SC]=gb.hram_io[IO_IE]=gb.hram_io[IO_IF]=0;
+    for(unsigned bank=0;bank<4;bank++){
+        bank_map[bank]=cache[bank];
+        cache[bank][0x200]=0x06;
+        cache[bank][0x201]=(uint8_t)(0xa0+bank);
+    }
+    for(unsigned mode=0;mode<=1;mode++)for(unsigned value=0;value<256;value++){
+        unsigned bank=value&31;
+        bank=(bank?bank:1)&3;
+        gb.cart_mode_select=(bool)mode;
+        gb.selected_rom_bank=3;refresh_switch_read_map(&gb);
+        gb.cpu_reg.pc.reg=0x2200;gb.cpu_reg.a=(uint8_t)value;
+        gb.timer_pending=0;gb.timer_next=1000;
+        if(gb9288_native_cpu_block(&gb,&gb.cpu_reg,3)!=3||gb.cpu_reg.pc.reg!=0x4202||
+                gb.cpu_reg.bc.bytes.b!=0xa0+bank||gb.selected_rom_bank!=bank||gb.timer_pending!=40||
+                read_map[2]!=gb.vram)return 0x100+value+mode*256;
+        for(unsigned page=0;page<4;page++)
+            if(read_map[4+page]!=cache[bank]+page*4096)return 0x300+value+mode*256;
+    }
+    gb.selected_rom_bank=3;refresh_switch_read_map(&gb);bank_map[2]=NULL;
+    gb.cpu_reg.pc.reg=0x2200;gb.cpu_reg.a=2;
+    GbNativeCpuRequest request=gb9288_native_request(&gb,&gb.cpu_reg,1);
+    request.deadline=1000;
+    request.allow_fallback=0;
+    gb9288_native_decode(&request);
+    if(gb9288_native_execute(&request)||request.cycles||gb.cpu_reg.pc.reg!=0x2200||
+            gb.selected_rom_bank!=3||read_map[4]!=cache[3])return 0x500;
+    bank_map[2]=cache[2];request.deadline=12;
+    if(gb9288_native_execute(&request)||request.cycles||gb.cpu_reg.pc.reg!=0x2200||
+            gb.selected_rom_bank!=3||read_map[4]!=cache[3])return 0x501;
+    return 0x5a17;
+}
+#endif
 #ifdef GB_NATIVE_MBC3_BANK
+#ifdef GB_NATIVE_MBC1_BANK
+static unsigned native_mapper_leaf_cases(void){
+    static const uint8_t caller[]={0xcd,0x80,0x22};
+    static const uint8_t constant[]={0x3e,0x42,0xea,0x00,0x21,0xc9};
+    static const uint8_t mirror[]={0xea,0x00,0x21,0xea,0x20,0xc1,0xc9};
+    memcpy(gb.vram+0x260,caller,sizeof(caller));
+    for(unsigned kind=0;kind<4;kind++){
+        unsigned writes_mirror=kind>=2,clocks=writes_mirror?72:64;
+        gb.mbc=(kind&1)?3:1;
+        if(writes_mirror)memcpy(gb.vram+0x280,mirror,sizeof(mirror));
+        else memcpy(gb.vram+0x280,constant,sizeof(constant));
+        for(unsigned scenario=0;scenario<(writes_mirror?6u:5u);scenario++){
+            unsigned sp=scenario==0?0xfff0:scenario==5?0xc121:0xc141;
+            unsigned budget=scenario==2?3:4;
+            uint8_t *stack=sp>=0xff80?gb.hram_io+(sp&255u)-2:gb.wram+(sp&8191u)-2;
+            gb9288_native_cpu_reset();
+            gb.selected_rom_bank=3;refresh_switch_read_map(&gb);
+            bank_map[2]=scenario==4?NULL:cache[2];
+            gb.cpu_reg.pc.reg=0x2260;gb.cpu_reg.sp.reg=(uint16_t)sp;
+            gb.cpu_reg.a=writes_mirror?0x42:0x83;gb.cpu_reg.f.reg=0xb0;
+            gb.timer_pending=0;gb.timer_next=1000;
+            stack[0]=0x5a;stack[1]=0xa5;
+            if(scenario!=5)gb.wram[0x120]=0x15;
+            GbNativeCpuRequest request=gb9288_native_request(&gb,&gb.cpu_reg,budget);
+            request.allow_fallback=0;
+            request.deadline=scenario==3?clocks:1000;
+            gb9288_native_decode(&request);
+            unsigned handler=writes_mirror?1+(kind&1):0;
+            if(!request.decoded||request.decoded[0x60].handler!=gb9288_native_mapper_leaf_dispatch[handler])
+                return 0x600+kind*16+scenario;
+            unsigned steps=gb9288_native_execute(&request);
+            bank_map[2]=cache[2];
+            if(scenario>=2){
+                if(steps||request.cycles||gb.selected_rom_bank!=3||read_map[4]!=cache[3]||
+                        gb.cpu_reg.pc.reg!=0x2260||stack[0]!=0x5a||stack[1]!=0xa5)
+                    return 0x640+kind*16+scenario;
+            }else{
+                if(steps!=4||request.cycles!=clocks||gb.selected_rom_bank!=2||
+                        gb.cpu_reg.pc.reg!=0x2263||gb.cpu_reg.sp.reg!=sp||gb.cpu_reg.a!=0x42||
+                        gb.cpu_reg.f.reg!=0xb0||stack[0]!=0x63||stack[1]!=0x22||
+                        gb.wram[0x120]!=(writes_mirror?0x42:0x15))return 0x680+kind*16+scenario;
+                for(unsigned page=0;page<4;page++)
+                    if(read_map[4+page]!=cache[2]+page*4096)return 0x6c0+kind*16+scenario;
+            }
+        }
+    }
+    return 0x5a17;
+}
+#endif
 unsigned native_mbc3_bank_check(void){
     if(native_core_prepare(0))return 1;
     static const uint8_t fixed_code[]={0xea,0x00,0x20,0xc3,0x00,0x42};
@@ -1359,7 +1524,11 @@ unsigned native_mbc3_bank_check(void){
             return 0x307;
         for(unsigned page=0;page<4;page++)if(read_map[4+page]!=cache[3]+page*4096)return 0x308;
     }
+#ifdef GB_NATIVE_MBC1_BANK
+    return native_mapper_leaf_cases();
+#else
     return 0x5a17;
+#endif
 }
 #endif
 #ifdef GB_ENABLE_MAPPED_CART_RAM
@@ -1839,6 +2008,44 @@ unsigned native_io_cpu_check(void){
 }
 #ifdef GB_NATIVE_LY_WAIT_EXIT
 volatile uint32_t native_ly_wait_failure[24];
+#ifdef PEANUT_GB_VBLANK_EVENT_BATCH
+static unsigned native_vblank_ly_poll_check(void){
+    static const struct {uint8_t line,target,branch;uint16_t count;} cases[]={
+        {145,145,0x28,440}, {144,146,0x20,144}, {152,0,0x20,428}
+    };
+    static const unsigned budgets[]={5,32,128,256};
+    for(unsigned test=0;test<sizeof(cases)/sizeof(cases[0]);test++){
+        const uint8_t code[]={0xf0,IO_LY,0xfe,cases[test].target,cases[test].branch,0xfa,0x04,0x18,0xfd};
+        memcpy(gb.vram+0x200,code,sizeof(code));
+        read_map[2]=gb.vram;
+        for(unsigned plan=0;plan<sizeof(budgets)/sizeof(budgets[0]);plan++){
+            unsigned budget=budgets[plan];uint32_t expected=0;
+            for(unsigned batched=0;batched<2;batched++){
+                gb.cpu_reg=(struct cpu_registers_s){0};gb.cpu_reg.pc.reg=0x2200;
+                gb.gb_frame=gb.cpu_error=gb.gb_halt=gb.gb_ime=gb.lcd_blank=false;
+                gb.direct.frame_skip=true;gb.display.frame_skip_count=false;
+                gb.display.WY=gb.display.window_clear=0;
+                gb.hram_io[IO_LCDC]=0xb1;gb.hram_io[IO_LY]=cases[test].line;
+                gb.hram_io[IO_LYC]=gb.hram_io[IO_WY]=0;
+                gb.hram_io[IO_STAT]=0x81;
+                gb.hram_io[IO_IE]=gb.hram_io[IO_IF]=0;
+                gb.hram_io[IO_TAC]=gb.hram_io[IO_SC]=gb.hram_io[IO_DIV]=0;
+                memset(&gb.counter,0,sizeof(gb.counter));gb.counter.lcd_count=cases[test].count;
+                gb.timer_pending=0;__gb_update_deadline(&gb);
+                for(unsigned steps=0;steps<budget;){
+                    unsigned actual=__gb_run_cpu_cold(&gb,batched?budget-steps:1);
+                    if(!actual||gb.cpu_error)return 0x300+test*4+plan;
+                    steps+=actual;
+                }
+                __gb_sync_timers(&gb);
+                if(!batched)expected=state_digest();
+                else if(expected!=state_digest())return 0x310+test*4+plan;
+            }
+        }
+    }
+    return 0x5a17;
+}
+#endif
 unsigned native_ly_wait_exit_check(void){
     enum { FALLBACK, EXIT_LOOP, CONTINUE_LOOP };
     static const struct {unsigned line,cycle,pending,target,budget,result,block,branch;} cases[]={
@@ -1908,7 +2115,11 @@ unsigned native_ly_wait_exit_check(void){
                 else if(memcmp(actual,facts,sizeof(facts)))return 0x200+test*6+format*3+video;
             }
         }
+#ifdef PEANUT_GB_VBLANK_EVENT_BATCH
+    return native_vblank_ly_poll_check();
+#else
     return 0x5a17;
+#endif
 }
 #endif
 volatile uint32_t native_event_failure[16];
@@ -1995,6 +2206,183 @@ unsigned native_repeat_loop_check(void){
     return 0x5a17;
 }
 #endif
+#ifdef GB_NATIVE_MEMORY_POLL
+unsigned native_memory_poll_check(void){
+    static const uint8_t programs[][10]={
+        {0xf0,0x90,0xb7,0x28,0xfb},
+        {0xf0,0x90,0xa7,0x20,0xfb},
+        {0xcb,0x76,0x20,0xfc},
+        {0xf0,0x90,0xcb,0x47,0x28,0xfa},
+        {0xf0,0x90,0xcb,0x6f,0x20,0xfa,0xcb,0x77,0x20,0xf6}
+    };
+    static const unsigned budgets[]={2,3,5,8,256};
+    static const uint16_t addresses[]={0xff90,0xc216,0xe216,0xff41};
+    if(native_core_prepare(0))return 1;
+    is_demo=0;
+    preloaded_rom=(uint8_t *)cache;
+    preloaded_bytes=rom_size=32768;
+    bank_map[0]=preloaded_rom;
+    bank_map[1]=preloaded_rom+16384;
+    gb.mbc=0;gb.num_rom_banks_mask=1;gb.selected_rom_bank=1;
+    memset(&gb.cpu_reg,0,sizeof(gb.cpu_reg));
+    memset(&gb.counter,0,sizeof(gb.counter));
+    memset(gb.hram_io,0,sizeof(gb.hram_io));
+    gb.hram_io[IO_BOOT]=1;
+    gb.gb_frame=gb.cpu_error=gb.gb_halt=gb.gb_ime=false;
+    gb.timer_pending=0;
+    native_event_initial=gb;
+    for(unsigned shape=0;shape<sizeof(programs)/sizeof(programs[0]);shape++){
+        unsigned pc=shape==4?0x22f7:0x2200;
+        memset(preloaded_rom,0,preloaded_bytes);
+        memcpy(preloaded_rom+pc,programs[shape],sizeof(programs[shape]));
+        gb9288_native_cpu_reset();
+        for(unsigned scenario=0;scenario<32;scenario++){
+            unsigned budget=budgets[scenario%5],reference_steps=0;
+            for(unsigned pass=0;pass<2;pass++){
+                gb=native_event_initial;
+                gb.cpu_reg.pc.reg=(uint16_t)pc;
+                gb.cpu_reg.hl.reg=addresses[scenario&3];
+                gb.cpu_reg.a=0x91;
+                gb.cpu_reg.f.reg=(scenario&4)?0x10:0;
+                gb.hram_io[0x90]=gb.wram[0x216]=(scenario&8)?0x40:((scenario&2)?0x20:0);
+                if(scenario&16)gb.counter.lcd_off_count=LCD_FRAME_CYCLES-36;
+                __gb_update_deadline(&gb);
+                refresh_read_map(&gb);
+                if(!pass){
+                    while(reference_steps<budget&&!gb.gb_frame&&!gb.cpu_error)
+                        reference_steps+=__gb_run_cpu_cold(&gb,1);
+                    __gb_sync_timers(&gb);
+                    native_event_actual=gb;
+                }else{
+                    GbNativeCpuRequest request=gb9288_native_request(&gb,&gb.cpu_reg,budget);
+                    gb9288_native_decode(&request);
+                    if(!request.decoded||request.decoded[pc&255].handler!=gb9288_native_memory_poll_dispatch)
+                        return 0x100+shape;
+                    unsigned steps=gb9288_native_cpu_block(&gb,&gb.cpu_reg,budget);
+                    __gb_sync_timers(&gb);
+                    if(steps!=reference_steps||memcmp(&gb,&native_event_actual,sizeof(gb)))
+                        return 0x200+shape*32+scenario;
+                }
+            }
+        }
+    }
+    preloaded_rom=NULL;preloaded_bytes=0;clear_cache();
+    return 0x5a17;
+}
+#endif
+#ifdef GB_NATIVE_COUNTED_LOOPS
+unsigned native_counted_loop_check(void){
+    enum { START=0x2280,TABLE=0x0160 };
+    static const uint8_t programs[][20]={
+        {0x19,0x05,0x20,0xfc},
+        {0x7d,0xfe,0xa0,0xd2,0x8f,0x22,0x3e,0xb4,0x77,0x23,0x23,0x23,0x23,0x18,0xf1},
+        {0x70,0x19,0x7d,0xb9,0x20,0xfa},
+        {0x1a,0xbe,0x28,2,0x77,0xe2,0x2c,0x1c,0x0c,0x79,0xfe,0x97,0x20,0xf2},
+        {0xc5,6,0,0x21,0x60,0xc1,9,0x7e,0xa7,0x28,2,0x14,0,0xc1,0x0c,5,0x20,0xee},
+        {0xc5,6,0,0x21,0x60,0xc1,9,0x7e,0xfe,1,0x20,2,0x14,0,0xc1,0x0c,5,0xc2,0x80,0x22},
+        {0xc5,6,0,0x21,0x60,0xc1,9,0x7e,0xfe,1,0xcc,0x60,0x22,0xc1,0x0c,5,0x20,0xee},
+        {0x1a,0xbe,0x28,2,0x77,0xe2,0x2c,0x1c,0x0c,0x79,0xfe,0x21,0x20,0xf2},
+        {0x1a,0xbe,0x28,8,0x77,0xe2,0x79,0xfe,0x14,0x20,1,4,0x2c,0x1c,0x0c,0x79,0xfe,0x21,0x20,0xec},
+        {0x36,0x5b,0x3e,0x2f,0x85,0xfe,0x97,0x38,2,0xd6,0x97,0x6f,0x0d,0x20,0xf1},
+        {0x79,0xea,0x3f,0xc0,0x21,0x60,0xc1,9,0x7e,0xa7,0x28,1,0x14,0x0d,0x79,0xfe,0xff,0x20,0xed},
+        {0x2e,0x75,0xcb,0x4e,0x28,1,0x14,0x21,0x60,0xc0,0x34,0x7e,0x67,0xfe,0xc8,0x20,0xef},
+        {0xd5,0xcd,0x60,0x22,0x1e,0x13,0x1a,0xa7,0x28,1,0x14,0xd1,0x14,0x1d,0xc8,0x18,0xef},
+        {0xcd,0x60,0x22,0x2c,0x2c,0x3d,0x20,0xf8},
+        {0xcd,0x60,0x22,0x2c,0x2c,0x3d,0x20,0xf8}
+    };
+    static const unsigned budgets[]={2,3,10,15,46,64,256,512};
+    static const uint16_t hl[]={0xfff0,0xc040,0xdff0,0xfd40,0xff98,0xc093,0xdf80,0xe080};
+    static const uint16_t de[]={0xf4cb,4,4,0xc300,0xc405,0xe293,0xdfd1,8};
+    static const uint16_t stacks[]={0xc162,0xfffd,0xe003,0xc161,0xdffa,0xfe00,0xfec0,0xc200};
+    if(native_core_prepare(0))return 1;
+    is_demo=0;preloaded_rom=(uint8_t *)cache;preloaded_bytes=rom_size=32768;
+    bank_map[0]=preloaded_rom;bank_map[1]=preloaded_rom+16384;
+    gb.mbc=0;gb.num_rom_banks_mask=1;gb.selected_rom_bank=1;
+    memset(&gb.cpu_reg,0,sizeof(gb.cpu_reg));
+    memset(&gb.counter,0,sizeof(gb.counter));
+    memset(gb.hram_io,0,sizeof(gb.hram_io));
+    memset(gb.wram,0,sizeof(gb.wram));
+    gb.hram_io[IO_BOOT]=1;
+    gb.gb_frame=gb.cpu_error=gb.gb_halt=gb.gb_ime=false;
+    gb.timer_pending=0;
+    native_event_initial=gb;
+    for(unsigned shape=0;shape<sizeof(programs)/sizeof(programs[0]);shape++){
+        memset(preloaded_rom,0,preloaded_bytes);
+        memcpy(preloaded_rom+START,programs[shape],sizeof(programs[shape]));
+        preloaded_rom[0x2260]=0x14;preloaded_rom[0x2261]=0xc9;
+        if(shape==12){
+            static const uint8_t mapper[]={0x3e,1,0xea,0x80,0x21,0xc9};
+            memcpy(preloaded_rom+0x2260,mapper,sizeof(mapper));
+        }
+        if(shape>=13){
+            uint8_t op=(uint8_t)(shape==13?0x0e:0x06);
+            const uint8_t rotate[]={0xcb,op,0x2c,0xcb,op,0x2d,0xc9};
+            memcpy(preloaded_rom+0x2260,rotate,sizeof(rotate));
+        }
+        gb9288_native_cpu_reset();
+        for(unsigned scenario=0;scenario<64;scenario++){
+            unsigned selection=scenario&7,budget=budgets[(scenario>>3)&7],reference_steps=0;
+            for(unsigned pass=0;pass<2;pass++){
+                gb=native_event_initial;
+                gb.cpu_reg.pc.reg=START;
+                gb.cpu_reg.sp.reg=stacks[selection];
+                gb.cpu_reg.hl.reg=hl[selection];
+                gb.cpu_reg.de.reg=de[selection];
+                gb.cpu_reg.bc.bytes.b=(uint8_t)(scenario&4?0:scenario+1);
+                gb.cpu_reg.bc.bytes.c=(uint8_t)(shape==3?0x90:scenario&4?248:0x2c);
+                if(shape==7||shape==8){
+                    gb.cpu_reg.hl.reg=(uint16_t)(selection&1?0xe980:0xc0f8);
+                    gb.cpu_reg.de.reg=(uint16_t)(selection&2?0xc0f7:0xe981);
+                    gb.cpu_reg.bc.bytes.c=(uint8_t)(0x12+(selection&4?3:0));
+                    for(unsigned n=0;n<6;n++)gb.wram[(gb.cpu_reg.de.reg+n)&8191]=(uint8_t)(n*25);
+                }
+                if(shape==10){
+                    gb.cpu_reg.bc.bytes.b=(uint8_t)(selection&2?0x1e:0);
+                    gb.cpu_reg.bc.bytes.c=(uint8_t)(selection&1?3:0);
+                    if(selection&4)gb.wram[(TABLE+(gb.cpu_reg.bc.reg&0xff00u)+1)&8191]=1;
+                }
+                if(shape==11){
+                    gb.wram[0x60]=(uint8_t)(selection&1?0xc0:0xc7);
+                    if(selection&4)gb.wram[0x175]=2;
+                }
+                if(shape==12){
+                    gb.mbc=1;
+                    gb.selected_rom_bank=selection&2?1:0;
+                    gb.cpu_reg.sp.reg=(uint16_t)(selection&4?0xc016:0xfff0);
+                    gb.cpu_reg.de.reg=(uint16_t)(selection&1?0xc001:0xc005);
+                    if(selection&1)gb.wram[0x113]=1;
+                }
+                gb.cpu_reg.f.reg=0xd0;gb.cpu_reg.a=0x91;
+                if(shape>=13){
+                    gb.cpu_reg.a=(uint8_t)(selection&1?0:selection&2?1:5);
+                    for(unsigned n=0;n<8;n++)gb.wram[(gb.cpu_reg.hl.reg+n)&8191]=(uint8_t)(n*37);
+                }
+                gb.wram[TABLE+(uint8_t)(gb.cpu_reg.bc.bytes.c+3)]=1;
+                if(scenario&2)gb.counter.lcd_off_count=LCD_FRAME_CYCLES-96;
+                __gb_update_deadline(&gb);refresh_read_map(&gb);
+                if(!pass){
+                    while(reference_steps<budget&&!gb.gb_frame&&!gb.cpu_error)
+                        reference_steps+=__gb_run_cpu_cold(&gb,1);
+                    __gb_sync_timers(&gb);native_event_actual=gb;
+                }else{
+                    GbNativeCpuRequest request=gb9288_native_request(&gb,&gb.cpu_reg,budget);
+                    gb9288_native_decode(&request);
+                    uintptr_t handler=gb9288_native_counted_dispatch;
+                    if(shape==11||shape==12)handler=gb9288_native_counted_precheck_dispatch[shape-11];
+                    if(!request.decoded||request.decoded[START&255].handler!=handler)
+                        return 0x100+shape;
+                    unsigned steps=gb9288_native_cpu_block(&gb,&gb.cpu_reg,budget);
+                    __gb_sync_timers(&gb);
+                    if(steps!=reference_steps||memcmp(&gb,&native_event_actual,sizeof(gb)))
+                        return 0x200+shape*64+scenario;
+                }
+            }
+        }
+    }
+    preloaded_rom=NULL;preloaded_bytes=0;clear_cache();
+    return 0x5a17;
+}
+#endif
 #ifdef GB_NATIVE_INDEXED_RECORD
 unsigned native_indexed_record_check(void){
     static const uint8_t wrappers[2][13]={
@@ -2060,12 +2448,22 @@ unsigned native_indexed_record_check(void){
 #ifdef GB_NATIVE_STAT_WAIT
 unsigned native_stat_wait_check(void){
     static const uint8_t code[]={0xf0,IO_STAT,0xe6,2,0x20,0xfa,0xea,0,0xc0};
-    static const unsigned cycles[]={0,72,80,124,248,252,448};
+    static const unsigned cycles[]={0,4,72,76,80,84,124,248,252,256,444,448,452};
     static const unsigned budgets[]={1,3,7,30};
     if(native_core_prepare(0))return 1;
     native_event_initial=gb;
     memset(cache[0],0,4096);
     memcpy(cache[0]+0x300,code,sizeof(code));
+    for(unsigned form=0;form<
+#ifdef GB_NATIVE_LCD_READ
+        3
+#else
+        2
+#endif
+        ;form++){
+    cache[0][0x302]=(uint8_t)(form==2?0xcb:0xe6);
+    cache[0][0x303]=(uint8_t)(form==2?0x4f:form+2);
+    gb9288_native_cpu_reset();
     for(unsigned c=0;c<sizeof(cycles)/sizeof(cycles[0]);c++)for(unsigned mode=0;mode<5;mode++){
         for(unsigned b=0;b<sizeof(budgets)/sizeof(budgets[0]);b++){
             uint32_t reference[3];
@@ -2091,10 +2489,11 @@ unsigned native_stat_wait_check(void){
                 }else while(steps<budgets[b]&&!gb.gb_frame&&!gb.cpu_error)steps+=__gb_run_cpu_cold(&gb,1);
                 __gb_sync_timers(&gb);
                 uint32_t actual[]={steps,state_digest(),native_render_buffer_digest(2166136261u)};
-                if(pass&&memcmp(actual,reference,sizeof(actual)))return 0x100+c*32+mode*4+b;
+                if(pass&&memcmp(actual,reference,sizeof(actual)))return 0x100+form*512+c*32+mode*4+b;
                 memcpy(reference,actual,sizeof(actual));
             }
         }
+    }
     }
     return 0x5a17;
 }
@@ -2180,6 +2579,42 @@ unsigned native_hram_loop_check(void){
     }
     return 0x5a17;
 }
+#ifdef GB_NATIVE_HRAM_DMA
+unsigned native_hram_dma_check(void){
+    static const uint8_t program[]={0x3e,0xc0,0xe0,0x46,0x3e,40,0x3d,0x20,0xfd,0xc9};
+    static const unsigned budgets[]={5,82,84,100};
+    if(native_core_prepare(0))return 1;
+    native_event_initial=gb;
+    for(unsigned leading=0;leading<2;leading++)for(unsigned mode=0;mode<5;mode++)for(unsigned b=0;b<4;b++){
+        unsigned completed=0;
+        for(unsigned pass=0;pass<2;pass++){
+            gb=native_event_initial;
+            memcpy(gb.hram_io+0x80,program,sizeof(program));
+            for(unsigned i=0;i<OAM_SIZE;i++)gb.wram[i]=(uint8_t)(i*7);
+            gb.wram[0x101]=0;gb.wram[0x102]=2;
+            gb.cpu_reg.pc.reg=(uint16_t)(leading?0xff80:0xff82);
+            gb.cpu_reg.sp.reg=mode&1?0xe101:0xc101;
+            gb.cpu_reg.a=0xc0;gb.cpu_reg.f.reg=0x10;
+            gb.gb_frame=gb.gb_halt=gb.gb_ime=false;
+            gb.hram_io[IO_LCDC]=mode==2?0:LCDC_ENABLE;
+            gb.hram_io[IO_LY]=mode==2?0:mode==3?153:144;
+            gb.hram_io[IO_LYC]=mode==3?0:145;
+            gb.hram_io[IO_STAT]=mode==2?0:IO_STAT_MODE_VBLANK|(mode==3?STAT_LYC_INTR:0);
+            gb.hram_io[IO_TAC]=mode==4?5:0;
+            gb.hram_io[IO_TIMA]=254;gb.hram_io[IO_IE]=gb.hram_io[IO_IF]=0;
+            gb.counter.lcd_count=mode==1||mode==3?452:0;
+            gb.counter.lcd_off_count=gb.counter.tima_count=gb.timer_pending=0;
+            refresh_read_map(&gb);__gb_update_deadline(&gb);
+            if(!pass)completed=gb9288_native_run_hram(&gb,budgets[b]);
+            else for(unsigned i=0;i<completed;i++)if(__gb_run_cpu_cold(&gb,1)!=1)return 0x100+b;
+            __gb_sync_timers(&gb);__gb_update_deadline(&gb);
+            if(!pass)native_event_actual=gb;
+            else if(memcmp(&gb,&native_event_actual,sizeof(gb)))return 0x200+leading*32+mode*4+b;
+        }
+    }
+    return 0x5a17;
+}
+#endif
 #endif
 unsigned native_event_cpu_check(void){
 #ifdef GB_ENABLE_NATIVE_EVENTS
@@ -2741,6 +3176,33 @@ unsigned native_super_cpu_check(void){
     return 0x5a17;
 }
 #ifdef GB_ENABLE_NATIVE_BLOCKS
+#ifdef GB_PACED_NATIVE_BLOCKS
+static unsigned native_deferred_block_check(void){
+    if(native_core_prepare(0))return 0x5010;
+    unsigned pc=0x200,tag=(pc>>8)+1,slot=gb9288_native_decode_index(pc,0);
+    preloaded_rom=cache[0];preloaded_bytes=16384;
+    uint8_t *code=preloaded_rom+pc;
+    memset(code,0xd3,16);
+    memset(code,0x04,4);
+    GbNativeDecoded *page=gb_native_decoded[slot];
+    for(unsigned pos=0;pos<4;pos++)page[pos]=(GbNativeDecoded){gb9288_native_dispatch[0x04],0};
+    gb_native_decoded_tags[slot]=tag;
+    gb_block_frame_budget=0;
+    gb9288_block_install(code,page,0,256,tag,slot,1);
+    if(gb_deferred_count!=1||page[0].handler!=gb9288_native_dispatch[0x04])return 0x5011;
+    gb_native_decoded_tags[slot]=tag+1;
+    gb9288_build_idle_block();
+    if(gb_deferred_count||page[0].handler!=gb9288_native_dispatch[0x04])return 0x5012;
+    gb_native_decoded_tags[slot]=tag;
+    gb9288_block_install(code,page,0,256,tag,slot,1);
+    gb9288_build_idle_block();
+    if(gb_deferred_count||page[0].handler<(uintptr_t)gb_block_arena||
+            page[0].handler>=(uintptr_t)(gb_block_arena+gb_block_used))return 0x5013;
+    preloaded_rom=NULL;preloaded_bytes=0;
+    gb9288_native_cpu_reset();
+    return 0x5a17;
+}
+#endif
 volatile uint32_t native_block_failure[20];
 unsigned native_block_cpu_check(void){
     static const unsigned pointer_ops[]={0xf0,0xe0,0xfa,0xea};
@@ -2773,6 +3235,10 @@ unsigned native_block_cpu_check(void){
                 kind?gb9288_native_pointer_dispatch[kind-1]:gb9288_native_dispatch[op];
             native_fast_program[length+3].handler=gb9288_native_dispatch[0xd3];
             uint16_t *code=gb9288_block_build(program,native_fast_program,0,length+3);
+            if(gb9288_native_block_templates[slot].flags&GB_BLOCK_CALLS_VRAM){
+                if(code)return 0x1800+slot;
+                continue;
+            }
             if(!code)return 0x1000+slot;
             native_fast_program[0].handler=(uintptr_t)code;
             gb.cpu_reg=initial;gb.gb_halt=gb.gb_ime=gb.gb_frame=gb.cpu_error=false;
@@ -2805,7 +3271,11 @@ unsigned native_block_cpu_check(void){
             gb_block_used=0;
         }
     }
+#ifdef GB_PACED_NATIVE_BLOCKS
+    return native_deferred_block_check();
+#else
     return 0x5a17;
+#endif
 }
 #endif
 #endif

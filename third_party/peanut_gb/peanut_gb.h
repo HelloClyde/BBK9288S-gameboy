@@ -842,7 +842,7 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 	if(addr==0xFF05&&(gb->hram_io[IO_TAC]&IO_TAC_ENABLE_MASK))__gb_sync_timers(gb);
 #endif
 #ifdef PEANUT_GB_LCD_EVENT_BATCH
-	if((addr==0xFF41||addr==0xFF44)&&__gb_lcd_batch_active(gb))__gb_sync_timers(gb);
+	if((addr==0xFF41||addr==0xFF44)&&__gb_lcd_register_batch_active(gb))__gb_sync_timers(gb);
 #endif
 #endif
 	switch(PEANUT_GB_GET_MSN16(addr))
@@ -1986,7 +1986,36 @@ static inline void __gb_advance_serial(struct gb_s *gb,uint_fast32_t cycles){
 
 #ifdef PEANUT_GB_LCD_EVENT_BATCH
 
+#ifdef PEANUT_GB_VBLANK_EVENT_BATCH
+/* During VBlank only coincidence and the transition back to OAM scan can
+ * signal the CPU. The deadline also bounds timer and serial interrupts. */
+static unsigned __gb_advance_vblank_batch(struct gb_s *gb,uint_fast32_t cycles){
+    unsigned line=gb->hram_io[IO_LY],stat=gb->hram_io[IO_STAT],lyc=gb->hram_io[IO_LYC];
+    uint_fast32_t count=gb->counter.lcd_count+cycles;
+    unsigned wrap=(LCD_VERT_LINES-line)*LCD_LINE_CYCLES;
+    if(count>=wrap+LCD_MODE2_OAM_SCAN_END)return 0;
+    if(count<LCD_LINE_CYCLES){gb->counter.lcd_count=count;return __gb_vblank_deadline(gb);}
+    unsigned lines=__gb_visible_lines(count),next=line+lines;
+    count-=lines*LCD_LINE_CYCLES;
+    if((stat&STAT_LYC_INTR)&&line<lyc&&lyc<=next&&lyc<LCD_VERT_LINES)gb->hram_io[IO_IF]|=LCDC_INTR;
+    if(next==LCD_VERT_LINES){
+        next=0;
+        stat=(stat&~STAT_MODE)|IO_STAT_MODE_OAM_SCAN;
+        gb->display.WY=gb->hram_io[IO_WY];
+        gb->display.window_clear=0;
+        if((stat&STAT_MODE_2_INTR)||((stat&STAT_LYC_INTR)&&lyc==0))gb->hram_io[IO_IF]|=LCDC_INTR;
+    }
+    gb->counter.lcd_count=count;
+    gb->hram_io[IO_LY]=(uint8_t)next;
+    gb->hram_io[IO_STAT]=(uint8_t)((stat&~STAT_LYC_COINC)|(next==lyc?STAT_LYC_COINC:0));
+    return next?__gb_vblank_deadline(gb):LCD_MODE2_OAM_SCAN_END-count;
+}
+#endif
+
 static unsigned __gb_advance_visible_batch(struct gb_s *gb,uint_fast32_t cycles){
+#ifdef PEANUT_GB_VBLANK_EVENT_BATCH
+    if(__gb_vblank_batch_active(gb))return __gb_advance_vblank_batch(gb,cycles);
+#endif
     if(!__gb_lcd_batch_active(gb))return 0;
     unsigned line=gb->hram_io[IO_LY];
     uint_fast32_t start=gb->counter.lcd_count,count=start+cycles;
@@ -1997,8 +2026,7 @@ static unsigned __gb_advance_visible_batch(struct gb_s *gb,uint_fast32_t cycles)
     count-=lines*LCD_LINE_CYCLES;
     if(lines){
         gb->hram_io[IO_LY]=(uint8_t)next;
-        gb->hram_io[IO_STAT]=(gb->hram_io[IO_STAT]&~STAT_LYC_COINC)|
-            (next==gb->hram_io[IO_LYC]?STAT_LYC_COINC:0);
+        gb->hram_io[IO_STAT]=(uint8_t)__gb_visible_lyc(gb,gb->hram_io[IO_STAT],line,next);
     }
     gb->counter.lcd_count=count;
     if(next==LCD_HEIGHT){
@@ -2022,6 +2050,9 @@ static unsigned __gb_advance_visible_batch(struct gb_s *gb,uint_fast32_t cycles)
         }
     }
 #ifdef GB_ENABLE_LCD_REUSE_DEADLINE
+#ifdef PEANUT_GB_VBLANK_EVENT_BATCH
+    if(next==LCD_HEIGHT)return __gb_vblank_deadline(gb);
+#endif
     return next==LCD_HEIGHT?LCD_LINE_CYCLES-count:__gb_visible_deadline(next,count,render);
 #else
     return 1;
@@ -2164,7 +2195,7 @@ static void __gb_advance_timers(struct gb_s *gb,uint_fast32_t inst_cycles)
              * batch has already resolved the next LCD state and draw point. */
             if(direct_lcd_callback&&!(gb->hram_io[IO_TAC]&IO_TAC_ENABLE_MASK)&&
                     !__gb_serial_clocked(gb)){
-                gb->timer_next=lcd_deadline;
+                gb->timer_next=__gb_limit_lyc(gb,lcd_deadline);
                 goto pgb_timer_done;
             }
 #endif
@@ -2515,6 +2546,10 @@ void __gb_step_cpu(struct gb_s *gb)
 
 	case 0x0A: /* LD A, (BC) */
 		PGB_OP(0A)
+#ifdef PEANUT_GB_BULK_TRANSFERS
+        {unsigned fast=gb9288_bulk_execute(gb,&PGB_CPU(gb),(uint16_t)(PGB_CPU(gb).pc.reg-1),budget-completed);
+         if(fast){completed+=fast-1;goto pgb_step_done;}}
+#endif
 		PGB_CPU(gb).a = __gb_read(gb, PGB_CPU(gb).bc.reg);
 		break;
 

@@ -101,6 +101,9 @@ static __attribute__((noinline)) void snapshot_capture(GbSnapshot *state){
     if(gb_audio){
         gb_audio_render(&gb);
         state->apu=gb_audio->apu;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+        state->apu.varying=0;
+#endif
         state->audio_div_phase=gb_audio->div_phase;
         state->audio_sample_phase=gb_audio->sample_phase;
         state->has_audio=1;
@@ -198,6 +201,9 @@ static __attribute__((noinline)) void snapshot_apply(const GbSnapshot *state){
         gb_audio->sample_phase=0;
         if(state->has_audio){
             gb_audio->apu=state->apu;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+            gb_apu_restore_level_kinds(&gb_audio->apu,gb.hram_io);
+#endif
             gb_audio->div_phase=state->audio_div_phase;
             gb_audio->sample_phase=state->audio_sample_phase;
         }else gb_apu_reset(&gb_audio->apu,gb.hram_io);
@@ -221,6 +227,16 @@ static __attribute__((noinline)) int emulator_snapshot(int restore){
     GbSnapshot *state=malloc(size);
 #else
     GbSnapshot *state=bb9288_malloc(size);
+#if defined(PEANUT_GB_NATIVE_CPU) && defined(GB_ENABLE_NATIVE_BLOCKS) && !defined(GB_NATIVE_CORE_TEST)
+    if((!state||state==(void *)(intptr_t)-1)&&gb_block_arena){
+        /* Decoded entries point into the translated code arena. Clear them
+         * before releasing the optional cache to make room for the snapshot. */
+        emulator_sync_draw();
+        gb9288_native_cpu_reset();
+        gb9288_blocks_close();
+        state=bb9288_malloc(size);
+    }
+#endif
 #endif
     if(!state||state==(void *)(intptr_t)-1){emu_error="快照内存不足";return 0;}
     int latest=-1,invalid=0,ok=0;

@@ -25,9 +25,13 @@ int main(void){
         assert(__gb_visible_lines(cycles)==cycles/LCD_LINE_CYCLES);
 #endif
     for(unsigned index=0;index<sizeof(gb.vram);index++)gb.vram[index]=(uint8_t)(index*37u+(index>>8));
-    for(unsigned trial=0;trial<96;trial++){
+    for(unsigned trial=0;trial<144;trial++){
         unsigned count=positions[trial%6],ly=(trial*17)%144;
         unsigned mode=count<80?2:count<252?3:0;
+        unsigned in_vblank=trial>=96,simultaneous=!in_vblank&&(trial&15)==7;
+        unsigned coincidence=(trial&8)||simultaneous;
+        if(simultaneous)ly=143;
+        if(in_vblank){ly=144+(trial%10);mode=1;}
         gb9288_invalidate_video_cache();
         memset(complete_frame,255,sizeof(complete_frame));
         memset(render_frame,255,sizeof(render_frame));
@@ -43,12 +47,21 @@ int main(void){
         gb.hram_io[IO_DIV]=0;
         gb.hram_io[IO_LCDC]=0xf1;
         gb.hram_io[IO_LY]=(uint8_t)ly;
-        gb.hram_io[IO_LYC]=(uint8_t)(ly+(trial&1));
-        gb.hram_io[IO_STAT]=(uint8_t)(0x80|mode|((trial&1)?0:STAT_LYC_COINC));
+        unsigned lyc=in_vblank&&trial%3==0?0:ly+(trial&1);
+        gb.hram_io[IO_LYC]=(uint8_t)lyc;
+        gb.hram_io[IO_STAT]=(uint8_t)(0x80|mode|(ly==lyc?STAT_LYC_COINC:0)|
+            (coincidence?STAT_LYC_INTR:0));
         gb.hram_io[IO_IF]=gb.hram_io[IO_IE]=gb.hram_io[IO_SC]=0;
         gb.hram_io[IO_TAC]=trial&4?5:0;
         gb.hram_io[IO_TIMA]=249;
         gb.hram_io[IO_TMA]=0x18;
+        if(simultaneous){
+            /* Set the timer to overflow as LY enters VBlank and equals LYC. */
+            unsigned remaining=LCD_LINE_CYCLES-count,ticks=(remaining+15)/16;
+            gb.hram_io[IO_TAC]=5;
+            gb.hram_io[IO_TIMA]=(uint8_t)(256-ticks);
+            gb.counter.tima_count=ticks*16-remaining;
+        }
         gb.hram_io[IO_WX]=7;
         gb.display.WY=30;
         gb.display.window_clear=0;
@@ -61,7 +74,7 @@ int main(void){
         __gb_update_deadline(&gb);
         for(unsigned sample=0;sample<10&&!gb.gb_frame;sample++){
             if(sample==4)__gb_write(&gb,0xff41,0x38);
-            if(sample==6)__gb_write(&gb,0xff41,0);
+            if(sample==6)__gb_write(&gb,0xff41,coincidence?STAT_LYC_INTR:0);
             __gb_run_cpu(&gb,sample<8?2u+sample*67u:30000u);
             unsigned actual_ly=__gb_read(&gb,0xff44),actual_stat=__gb_read(&gb,0xff41);
             __gb_sync_timers(&gb);

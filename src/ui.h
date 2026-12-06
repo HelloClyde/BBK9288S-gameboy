@@ -1,8 +1,10 @@
 #include "ui_font.h"
 enum { UI_HOME,UI_PLAY,UI_MENU,UI_HELP };
 static int ui_mode,selection,quit_requested,paint_pending;
-static uint8_t key_pressed,touch_pressed;
+static uint8_t key_pressed,touch_pressed,physical_pressed;
 static const char *notice;
+
+static uint8_t game_controls(void){return key_pressed|touch_pressed|physical_pressed;}
 
 typedef enum { MENU_RESUME, MENU_PICK_ROM, MENU_SAVE_SNAPSHOT, MENU_LOAD_SNAPSHOT, MENU_SOUND, MENU_HELP, MENU_EXIT } MenuAction;
 typedef struct { const char *label; MenuAction action; } MenuItem;
@@ -128,8 +130,7 @@ static void small_button(int x,int y,int w,const char *label,int down){
     if(!down)rectangle(x+6,y,w-12,1,15);
     text(x+(w-(int)str_length(label)*6)/2,y+1,label,down?15:0);
 }
-static void render_controls(void){
-    uint8_t pressed=key_pressed|touch_pressed;
+static void render_controls_for_mask(uint8_t pressed){
     /* A quiet molded panel below the untouched 160x144 GB image. */
     memset(frame+144*80,0xdd,96*80);
     rectangle(0,144,160,1,3);rectangle(0,145,160,1,15);
@@ -154,8 +155,9 @@ static void render_controls(void){
     small_button(65,224,41,"SELECT",(pressed&JOYPAD_SELECT)!=0);
     small_button(113,224,40,"START",(pressed&JOYPAD_START)!=0);
 }
+static void render_controls(void){render_controls_for_mask(game_controls());}
 #ifdef GB_ENABLE_TWO_BIT_GAME
-static void copy_four_gray_controls(volatile uint8_t *out){
+static void copy_control_shades(volatile uint8_t *out,unsigned x,unsigned y,unsigned width,unsigned rows){
     /* Dither the interface shades only. The game already uses four levels. */
     static const uint8_t bias[2][2]={{0,3},{4,1}};
     static uint8_t pairs[2][256];
@@ -167,22 +169,64 @@ static void copy_four_gray_controls(volatile uint8_t *out){
         }
         ready=1;
     }
-    const uint8_t *source=frame+GB_VIDEO_GAME_UI_BYTES;
-    for(unsigned y=144;y<240;y++){
+    for(unsigned row=0;row<rows;row++,y++){
         const uint8_t *map=pairs[y&1];
-        for(unsigned x=0;x<40;x++){
+        const uint8_t *source=frame+y*GB_VIDEO_PITCH+x*2;
+        for(unsigned column=0;column<width;column++){
             unsigned left=map[*source++],right=map[*source++];
             *out++=(uint8_t)((left<<4)|right);
         }
     }
 }
+#ifndef GB_ENABLE_NEUTRAL_CONTROLS_CACHE
+static void copy_four_gray_controls(volatile uint8_t *out){
+    copy_control_shades(out,0,GB_VIDEO_GAME_LINES,GB_VIDEO_GAME_PITCH,240-GB_VIDEO_GAME_LINES);
+}
+#endif
 #ifdef GB_ENABLE_NEUTRAL_CONTROLS_CACHE
 #define GB_NEUTRAL_CONTROLS_CACHE 1
+typedef struct {uint8_t key,x,y,width,rows;} ControlRegion;
+/* Bounds in 2-bit bytes and absolute screen rows. The pressed artwork of
+ * each control fits in its own region, including adjacent packed pixels. */
+static const ControlRegion control_regions[]={
+    {JOYPAD_UP,6,173,5,15}, {JOYPAD_DOWN,6,205,5,16},
+    {JOYPAD_LEFT,2,189,5,15}, {JOYPAD_RIGHT,10,189,5,15},
+    {JOYPAD_A,29,170,9,33}, {JOYPAD_B,20,187,9,33},
+    {JOYPAD_SELECT,16,224,11,15}, {JOYPAD_START,28,224,11,15}
+};
+enum { CONTROL_REGIONS=sizeof(control_regions)/sizeof(control_regions[0]),CONTROL_REGION_BYTES=9*33 };
 static gb_video_word_t neutral_controls[(GB_VIDEO_FRAME_BYTES-GB_VIDEO_GAME_UI_BYTES)/8];
+static uint8_t pressed_controls[CONTROL_REGIONS][CONTROL_REGION_BYTES];
 
-static void prepare_neutral_controls(void){
-    render_controls();
-    copy_four_gray_controls((volatile uint8_t *)neutral_controls);
+static void prepare_game_controls(void){
+    render_controls_for_mask(0);
+    copy_control_shades((volatile uint8_t *)neutral_controls,0,GB_VIDEO_GAME_LINES,GB_VIDEO_GAME_PITCH,
+                        240-GB_VIDEO_GAME_LINES);
+    for(unsigned i=0;i<CONTROL_REGIONS;i++){
+        const ControlRegion *region=control_regions+i;
+        render_controls_for_mask(region->key);
+        copy_control_shades(pressed_controls[i],region->x,region->y,region->width,region->rows);
+    }
+}
+
+static void copy_game_controls(volatile uint8_t *out,uint8_t before,uint8_t pressed,int repaint){
+    uint8_t changed=before^pressed;
+    if(repaint){
+        gb_copy_video_words((volatile gb_video_word_t *)out,neutral_controls,sizeof(neutral_controls)/sizeof(*neutral_controls));
+        changed=pressed;
+    }
+    for(unsigned i=0;i<CONTROL_REGIONS&&changed;i++){
+        const ControlRegion *region=control_regions+i;
+        if(!(changed&region->key))continue;
+        changed^=region->key;
+        unsigned offset=(region->y-GB_VIDEO_GAME_LINES)*GB_VIDEO_GAME_PITCH+region->x;
+        unsigned down=pressed&region->key;
+        const uint8_t *source=down?pressed_controls[i]:(const uint8_t *)neutral_controls+offset;
+        unsigned source_pitch=down?region->width:GB_VIDEO_GAME_PITCH;
+        volatile uint8_t *dest=out+offset;
+        for(unsigned row=0;row<region->rows;row++,dest+=GB_VIDEO_GAME_PITCH,source+=source_pitch)
+            for(unsigned x=0;x<region->width;x++)dest[x]=source[x];
+    }
 }
 #endif
 #endif
@@ -230,7 +274,7 @@ static void pause_game(void){
 #ifdef GB_ENABLE_AUDIO
     gb_audio_suspend();
 #endif
-    ui_mode=UI_MENU;selection=0;key_pressed=touch_pressed=0;paint_pending=1;
+    ui_mode=UI_MENU;selection=0;key_pressed=touch_pressed=physical_pressed=0;paint_pending=1;
 }
 static uint8_t touch_key(int x,int y){
     if(y>=170&&y<188&&x>=24&&x<47)return JOYPAD_UP;

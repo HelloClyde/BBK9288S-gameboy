@@ -77,7 +77,8 @@ static __attribute__((noinline)) unsigned __gb_fast_halt_visible(struct gb_s *gb
 static __attribute__((noinline)) unsigned __gb_fast_halt_timed(struct gb_s *gb,uint_fast32_t incoming){
     unsigned line=gb->hram_io[IO_LY],count=gb->counter.lcd_count,stat=gb->hram_io[IO_STAT];
     if(gb->gb_frame||!(gb->hram_io[IO_LCDC]&LCDC_ENABLE)||line>=LCD_HEIGHT||count>=LCD_LINE_CYCLES||
-            (stat&0x78)||(stat&STAT_MODE)!=__gb_visible_mode(count)||(gb->hram_io[IO_IF]&gb->hram_io[IO_IE])||
+            (stat&GB_LCD_UNBATCHED_STAT_IRQS)||(stat&STAT_MODE)!=__gb_visible_mode(count)||
+            (gb->hram_io[IO_IF]&gb->hram_io[IO_IE])||
             gb->gb_serial_tx||gb->gb_serial_rx)return 0;
     unsigned render=__gb_lcd_render_visible(gb);
     if(render&&(gb->display.lcd_draw_line!=draw_line||gb->direct.interlace))return 0;
@@ -101,7 +102,7 @@ static __attribute__((noinline)) unsigned __gb_fast_halt_timed(struct gb_s *gb,u
     if(gb->hram_io[IO_TAC]&IO_TAC_ENABLE_MASK)__gb_advance_tima(gb,elapsed);
     gb->counter.lcd_count=next_count;
     gb->hram_io[IO_LY]=(uint8_t)next;
-    stat=(stat&~(STAT_MODE|STAT_LYC_COINC))|(next==gb->hram_io[IO_LYC]?STAT_LYC_COINC:0);
+    stat=__gb_visible_lyc(gb,stat,line,next)&~STAT_MODE;
     if(next==LCD_HEIGHT){
         gb->hram_io[IO_STAT]=(uint8_t)(stat|IO_STAT_MODE_VBLANK);
         gb->hram_io[IO_IF]|=VBLANK_INTR;

@@ -7,6 +7,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def add_file(archive, name, contents):
+    entry = zipfile.ZipInfo(name)
+    entry.create_system = 3
+    entry.external_attr = 0o100644 << 16
+    archive.writestr(entry, contents, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def main():
     dist = ROOT / 'dist'
     exe = dist / 'gameboy.exe'
@@ -24,7 +31,7 @@ gameboy.exe 是设备的 D300 下载应用。通过原机的下载和应用注�
 
 将自己准备的 GB ROM 放在 A:\\ 或其子目录。点上方画面，或点手柄右上角三横线并选「选择 ROM」，即可打开系统文件选择器。随包的 9288S-demo.gb 是原创诊断 ROM。
 
-机身方向键移动，「确定」对应 A，「退出」对应 B。触屏手柄也可操作方向和 A/B，底部是 START 和 SELECT。游戏中点手柄右上角的三横线可暂停并打开菜单。
+机身方向键移动，「确定」对应 A，「退出」对应 B。可以按住方向键再按 A 或 B。触屏手柄也可操作方向和 A/B，底部是 START 和 SELECT。游戏中点手柄右上角的三横线可暂停并打开菜单。
 
 默认每两帧送屏一次，声音可在菜单中开启。
 
@@ -42,8 +49,9 @@ gameboy.exe 是设备的 D300 下载应用。通过原机的下载和应用注�
             (ROOT / 'sdk/LICENSE', 'licenses/SDK-LICENSE'), (ROOT / 'sdk/NOTICE.md', 'licenses/SDK-NOTICE.md'),
             (ROOT / 'docs/VALIDATION.md', 'docs/VALIDATION.md'), (ROOT / 'docs/media/demo.png', '界面预览.png'),
         ):
-            archive.write(source, name)
-        archive.writestr('licenses/Peanut-GB-LICENSE.txt', header[:header.index('*/') + 2] + '\n')
+            add_file(archive, name, source.read_bytes())
+        peanut_license = header[:header.index('*/') + 2] + '\n'
+        add_file(archive, 'licenses/Peanut-GB-LICENSE.txt', peanut_license.encode('utf-8'))
     with zipfile.ZipFile(target) as archive:
         if archive.testzip() or hashlib.sha256(archive.read(exe.name)).hexdigest() != checksum:
             raise SystemExit('Packaged D300 checksum verification failed')

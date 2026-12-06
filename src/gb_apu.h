@@ -17,13 +17,208 @@ typedef struct {
     int16_t pulse_level[2][8],wave_digit[16],wave_level[32];
     uint16_t sweep_period,noise;
     uint8_t active,sequence,sweep_ticks,sweep_active,sweep_decreased;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    /* Derived from the voice levels. This byte occupies snapshot padding. */
+    uint8_t varying;
+#endif
     int32_t dc;
 } GbApu;
+
+#if defined(GB_ENABLE_NATIVE_APU_MIX) && !defined(GB_HOST)
+/* Both kernels keep the tone phases and DC filter resident in C33 registers. */
+_Static_assert(sizeof(GbApuVoice)==20&&offsetof(GbApuVoice,step)==4&&
+    offsetof(GbApuVoice,low)==12&&offsetof(GbApuVoice,high)==14&&
+    offsetof(GbApu,pulse_level)==80&&offsetof(GbApu,wave_level)==144&&
+    offsetof(GbApu,noise)==210&&offsetof(GbApu,dc)==220,"C33 mixer layout");
+extern void gb_apu_three_native(GbApu *,int16_t *,unsigned);
+extern void gb_apu_four_native(GbApu *,int16_t *,unsigned);
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".globl gb_apu_three_native\n"
+    ".type gb_apu_three_native,@function\n"
+    "gb_apu_three_native:\n"
+    "pushn %r3\n"
+    "ld.w %r0, %r6\n"
+    "ld.w %r1, [%r0]\n"
+    "ext 20\n"
+    "ld.w %r2, [%r0]\n"
+    "ext 40\n"
+    "ld.w %r3, [%r0]\n"
+    "ext 4\n"
+    "ld.w %r9, [%r0]\n"
+    "ext 24\n"
+    "ld.w %r10, [%r0]\n"
+    "ext 44\n"
+    "ld.w %r11, [%r0]\n"
+    "ext 220\n"
+    "ld.w %r6, [%r0]\n"
+    "cmp %r8, 0\n"
+    "jreq .Lgb_apu_three_native_end\n"
+    ".Lgb_apu_three_native_sample:\n"
+    "add %r1, %r9\n"
+    "ld.w %r14, %r1\n"
+    "rl %r14, 4\n"
+    "and %r14, 14\n"
+    "add %r14, %r0\n"
+    "ext 80\n"
+    "ld.h %r14, [%r14]\n"
+    "add %r2, %r10\n"
+    "ld.w %r13, %r2\n"
+    "rl %r13, 4\n"
+    "and %r13, 14\n"
+    "add %r13, %r0\n"
+    "ext 96\n"
+    "ld.h %r13, [%r13]\n"
+    "add %r14, %r13\n"
+    "add %r3, %r11\n"
+    "ld.w %r13, %r3\n"
+    "rl %r13, 6\n"
+    "ext 0\n"
+    "and %r13, -2\n"
+    "add %r13, %r0\n"
+    "ext 144\n"
+    "ld.h %r13, [%r13]\n"
+    "add %r14, %r13\n"
+    "ld.w %r13, %r6\n"
+    "sra %r13, 8\n"
+    "sra %r13, 1\n"
+    "sub %r14, %r13\n"
+    "add %r6, %r14\n"
+    "sll %r14, 4\n"
+    "sub %r8, 1\n"
+    "jrne.d .Lgb_apu_three_native_sample\n"
+    "ld.h [%r7]+, %r14\n"
+    ".Lgb_apu_three_native_end:\n"
+    "ld.w [%r0], %r1\n"
+    "ext 20\n"
+    "ld.w [%r0], %r2\n"
+    "ext 40\n"
+    "ld.w [%r0], %r3\n"
+    "ext 220\n"
+    "ld.w [%r0], %r6\n"
+    "popn %r3\n"
+    "ret\n"
+    ".size gb_apu_three_native,.-gb_apu_three_native\n"
+    ".text\n"
+    ".balign 4\n"
+    ".globl gb_apu_four_native\n"
+    ".type gb_apu_four_native,@function\n"
+    "gb_apu_four_native:\n"
+    "pushn %r3\n"
+    "ld.w %r0, %r6\n"
+    "ld.w %r1, [%r0]\n"
+    "ext 20\n"
+    "ld.w %r2, [%r0]\n"
+    "ext 40\n"
+    "ld.w %r3, [%r0]\n"
+    "ext 4\n"
+    "ld.w %r9, [%r0]\n"
+    "ext 24\n"
+    "ld.w %r10, [%r0]\n"
+    "ext 44\n"
+    "ld.w %r11, [%r0]\n"
+    "ext 220\n"
+    "ld.w %r6, [%r0]\n"
+    "ext 60\n"
+    "ld.w %r4, [%r0]\n"
+    "ext 64\n"
+    "ld.w %r12, [%r0]\n"
+    "ext 210\n"
+    "ld.uh %r5, [%r0]\n"
+    "cmp %r8, 0\n"
+    "jreq .Lgb_apu_four_native_end\n"
+    ".Lgb_apu_four_native_sample:\n"
+    "add %r4, %r12\n"
+    "ld.w %r13, %r4\n"
+    "srl %r13, 8\n"
+    "srl %r13, 8\n"
+    "cmp %r13, 0\n"
+    "jreq .Lgb_apu_four_native_noise_ready\n"
+    "ld.w %r14, %r5\n"
+    "srl %r14, 1\n"
+    "xor %r14, %r5\n"
+    "sll %r14, 8\n"
+    "sll %r14, 7\n"
+    "or %r14, %r5\n"
+    /* A C33 register-controlled shift retires at most eight bits. */
+    "cmp %r13, 8\n"
+    "jrule .Lgb_apu_four_native_shift_low\n"
+    "srl %r14, 8\n"
+    "sub %r13, 8\n"
+    ".Lgb_apu_four_native_shift_low:\n"
+    "srl %r14, %r13\n"
+    "ext 511\n"
+    "and %r14, -1\n"
+    "ld.w %r5, %r14\n"
+    "ld.uh %r4, %r4\n"
+    ".Lgb_apu_four_native_noise_ready:\n"
+    "add %r1, %r9\n"
+    "ld.w %r14, %r1\n"
+    "rl %r14, 4\n"
+    "and %r14, 14\n"
+    "add %r14, %r0\n"
+    "ext 80\n"
+    "ld.h %r14, [%r14]\n"
+    "add %r2, %r10\n"
+    "ld.w %r13, %r2\n"
+    "rl %r13, 4\n"
+    "and %r13, 14\n"
+    "add %r13, %r0\n"
+    "ext 96\n"
+    "ld.h %r13, [%r13]\n"
+    "add %r14, %r13\n"
+    "add %r3, %r11\n"
+    "ld.w %r13, %r3\n"
+    "rl %r13, 6\n"
+    "ext 0\n"
+    "and %r13, -2\n"
+    "add %r13, %r0\n"
+    "ext 144\n"
+    "ld.h %r13, [%r13]\n"
+    "add %r14, %r13\n"
+    "ld.w %r13, %r5\n"
+    "and %r13, 1\n"
+    "xor %r13, 1\n"
+    "sll %r13, 1\n"
+    "add %r13, %r0\n"
+    "ext 72\n"
+    "ld.h %r13, [%r13]\n"
+    "add %r14, %r13\n"
+    "ld.w %r13, %r6\n"
+    "sra %r13, 8\n"
+    "sra %r13, 1\n"
+    "sub %r14, %r13\n"
+    "add %r6, %r14\n"
+    "sll %r14, 4\n"
+    "sub %r8, 1\n"
+    "jrne.d .Lgb_apu_four_native_sample\n"
+    "ld.h [%r7]+, %r14\n"
+    ".Lgb_apu_four_native_end:\n"
+    "ld.w [%r0], %r1\n"
+    "ext 20\n"
+    "ld.w [%r0], %r2\n"
+    "ext 40\n"
+    "ld.w [%r0], %r3\n"
+    "ext 220\n"
+    "ld.w [%r0], %r6\n"
+    "ext 60\n"
+    "ld.w [%r0], %r4\n"
+    "ext 210\n"
+    "ld.h [%r0], %r5\n"
+    "popn %r3\n"
+    "ret\n"
+    ".size gb_apu_four_native,.-gb_apu_four_native\n"
+);
+#endif
 
 static unsigned gb_apu_period(const uint8_t *io,unsigned voice){
     unsigned low=0x13+voice*5;
     return io[low]|(io[low+1]&7u)<<8;
 }
+
+/* The quotient depends only on the PSG period and the fixed sample rate. */
+static uint32_t gb_apu_steps[2048];
 
 static void gb_apu_frequency(GbApu *apu,const uint8_t *io,unsigned voice){
     GbApuVoice *v=&apu->voice[voice];
@@ -31,13 +226,19 @@ static void gb_apu_frequency(GbApu *apu,const uint8_t *io,unsigned voice){
     if(v->frequency_key==frequency+1)return;
     v->frequency_key=(uint16_t)(frequency+1);
     if(voice==3){
-        unsigned ratio=frequency&7u;
-        unsigned clocks=ratio?ratio*16u:8u;
-        v->step=((uint32_t)((1ull<<38)/GB_APU_RATE)/clocks)>>(frequency>>4);
+#define GB_NOISE_RATE(clocks) ((uint32_t)((1ull<<38)/GB_APU_RATE)/(clocks))
+        static const uint32_t steps[]={GB_NOISE_RATE(8),GB_NOISE_RATE(16),GB_NOISE_RATE(32),GB_NOISE_RATE(48),
+            GB_NOISE_RATE(64),GB_NOISE_RATE(80),GB_NOISE_RATE(96),GB_NOISE_RATE(112)};
+#undef GB_NOISE_RATE
+        v->step=steps[frequency&7u]>>(frequency>>4);
     }else{
-        uint32_t base=(uint32_t)((1ull<<44)/GB_APU_RATE);
-        if(voice==2)base>>=1;
-        v->step=(base/(2048-frequency))<<5;
+        uint32_t step=gb_apu_steps[frequency];
+        if(!step){
+            step=(uint32_t)((1ull<<44)/GB_APU_RATE)/(2048-frequency);
+            gb_apu_steps[frequency]=step;
+        }
+        if(voice==2)step>>=1;
+        v->step=step<<5;
     }
 }
 
@@ -48,10 +249,30 @@ static void gb_apu_pulse_levels(GbApu *apu,unsigned channel){
         apu->pulse_level[channel][phase]=(duty&0x80u)?voice->high:voice->low;
 }
 
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+static inline void gb_apu_level_kind(GbApu *apu,unsigned channel,unsigned varying){
+    unsigned bit=1u<<channel;
+    if(varying)apu->varying|=bit;
+    else apu->varying&=~bit;
+}
+
+static void gb_apu_restore_level_kinds(GbApu *apu,const uint8_t *io){
+    apu->varying=0;
+    for(unsigned channel=0;channel<4;channel++){
+        const GbApuVoice *voice=&apu->voice[channel];
+        gb_apu_level_kind(apu,channel,channel==2?
+            ((io[0x1c]&96u)&&voice->gain):(voice->low!=voice->high));
+    }
+}
+#endif
+
 static void gb_apu_levels(GbApu *apu,unsigned channel){
     GbApuVoice *voice=&apu->voice[channel];
     voice->low=(int16_t)(-15*(int)voice->gain);
     voice->high=(int16_t)((2*(int)voice->volume-15)*(int)voice->gain);
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    if(channel!=2)gb_apu_level_kind(apu,channel,voice->low!=voice->high);
+#endif
     if(channel<2)gb_apu_pulse_levels(apu,channel);
 }
 
@@ -62,6 +283,9 @@ static inline void gb_apu_wave_byte(GbApu *apu,unsigned index,unsigned value){
 
 static void gb_apu_wave_levels(GbApu *apu,const uint8_t *io){
     unsigned level=(io[0x1c]>>5)&3u;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    gb_apu_level_kind(apu,2,level&&apu->voice[2].gain);
+#endif
     for(unsigned i=0;i<16;i++){
         int digit=level?i>>(level-1):0;
         apu->wave_digit[i]=(int16_t)((digit*2-15)*apu->voice[2].gain);
@@ -328,7 +552,7 @@ static inline __attribute__((always_inline)) void gb_apu_noise_samples(GbApu *ap
     for(unsigned i=0;i<count;i++){
         phase+=step;
         if(fast){
-            noise=gb_apu_noise_wide_step(noise,phase>>16);
+            if(phase>=65536u)noise=gb_apu_noise_wide_step(noise,phase>>16);
         }else if(narrow){
             if(phase>=65536u)noise=gb_apu_noise_advance(noise,phase>>16,1);
         }else noise=gb_apu_noise_wide_advance(noise,phase>>16);
@@ -359,10 +583,21 @@ static void gb_apu_mix(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count,
         return;
     }
     if(active==3){gb_apu_filtered_pulses(apu,out,count,0);return;}
-    if(active==7){gb_apu_filtered_pulses(apu,out,count,1);return;}
+    if(active==7){
+#if defined(GB_ENABLE_NATIVE_APU_MIX) && !defined(GB_HOST)
+        gb_apu_three_native(apu,out,count);
+#else
+        gb_apu_filtered_pulses(apu,out,count,1);
+#endif
+        return;
+    }
     if(active==15&&!(io[0x22]&8u)&&apu->voice[3].step<=14u*65536u){
+#if defined(GB_ENABLE_NATIVE_APU_MIX) && !defined(GB_HOST)
+        gb_apu_four_native(apu,out,count);
+#else
         gb_apu_pulse_samples(apu,out,count);
         gb_apu_wave_noise_samples(apu,out,count);
+#endif
         return;
     }
     /* Filter in the final voice's pass when it is the wave or noise. */
@@ -398,9 +633,20 @@ static void gb_apu_mix(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count,
  * samples. Constant lanes still run, but their phase can advance at once. */
 static void gb_apu_samples(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count){
     unsigned active=apu->active;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    unsigned flat=active&~apu->varying;
+    if(!flat){
+        gb_apu_mix(apu,io,out,count,active);
+        return;
+    }
+#endif
     int constant=0;
     GbApuVoice *noise=&apu->voice[3];
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    if(flat&8u){
+#else
     if((active&8u)&&noise->low==noise->high){
+#endif
         uint32_t phase=noise->phase+count*noise->step;
         unsigned clocks=phase>>16;
         if(clocks){
@@ -411,7 +657,11 @@ static void gb_apu_samples(GbApu *apu,const uint8_t *io,int16_t *out,unsigned co
         constant+=noise->low;
         active&=~8u;
     }
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+    if(flat&4u){
+#else
     if((active&4u)&&(!(io[0x1c]&96u)||!apu->voice[2].gain)){
+#endif
         apu->voice[2].phase+=count*apu->voice[2].step;
         constant+=apu->wave_level[0];
         active&=~4u;
@@ -419,7 +669,11 @@ static void gb_apu_samples(GbApu *apu,const uint8_t *io,int16_t *out,unsigned co
     for(unsigned channel=0;channel<2;channel++){
         GbApuVoice *pulse=&apu->voice[channel];
         unsigned bit=1u<<channel;
+#ifdef GB_ENABLE_APU_LEVEL_CACHE
+        if(flat&bit){
+#else
         if((active&bit)&&pulse->low==pulse->high){
+#endif
             pulse->phase+=count*pulse->step;
             constant+=pulse->low;
             active&=~bit;

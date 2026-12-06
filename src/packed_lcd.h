@@ -175,6 +175,7 @@ typedef struct {
     uint32_t before,now;
     uint8_t mode,count,columns[PACKED_WORLD_MAX_CHANGES];
 } PackedWorldTileChanges;
+static uint32_t packed_tile_columns[256];
 #endif
 #endif
 #if defined(GB_ENABLE_WORLD_UNIFORM_TILE_ROWS) && defined(GB_ENABLE_TWO_BIT_GAME)
@@ -196,6 +197,8 @@ typedef struct {
 #endif
 #ifdef GB_PACKED_WORLD_TILE_HISTORY
     PackedWorldTileChanges changed_tiles;
+    uint8_t distinct_count, distinct_tiles[32];
+    uint32_t distinct_columns[32];
 #endif
 } PackedWorldChanges;
 static PackedWorldChanges packed_world_changes[64];
@@ -553,34 +556,75 @@ static __attribute__((noinline)) void packed_copy2_##PHASE(gb_video_word_t *out,
         *out++=word;low=high; \
     } \
 }
-GB_SHIFTED_COPY2(1,0,2)
 #if defined(GB_ENABLE_NATIVE_TWO_PIXEL_COPY) && !defined(GB_HOST)
-static __attribute__((noinline)) void packed_copy2_2(gb_video_word_t *out,const gb_video_word_t *src,unsigned words){
-    if(!words)return;
-    uint32_t word,next,neighbor;
-    /* Reverse the byte order so the four-bit shift follows the pixel stream. */
-    __asm__ volatile(
-        "ld.w %[word], [%[src]]+\n\t"
-        "1:\n\t"
-        "ld.w %[next], [%[src]]+\n\t"
-        "ld.ub %[neighbor], %[next]\n\t"
-        "srl %[neighbor], 4\n\t"
-        "swap %[word], %[word]\n\t"
-        "sll %[word], 4\n\t"
-        "or %[word], %[neighbor]\n\t"
-        "swap %[word], %[word]\n\t"
-        "ld.w [%[out]]+, %[word]\n\t"
-        "sub %[words], 1\n\t"
-        "jrne.d 1b\n\t"
-        "ld.w %[word], %[next]"
-        : [word]"=&r"(word),[next]"=&r"(next),[neighbor]"=&r"(neighbor),
-          [src]"+&r"(src),[out]"+&r"(out),[words]"+&r"(words)
-        : : "memory","cc");
+/* Reverse each loaded word once so any non-byte offset can be formed by
+ * joining a left shift of the current word and a right shift of the next. */
+#define GB_NATIVE_SHIFT_COPY2(PHASE,LEFT,RIGHT) \
+static __attribute__((noinline)) void packed_copy2_##PHASE( \
+        gb_video_word_t *out,const gb_video_word_t *src,unsigned words){ \
+    if(!words)return; \
+    uint32_t word,next,neighbor; \
+    __asm__ volatile( \
+        "ld.w %[word], [%[src]]+\n\t" \
+        ".if " #LEFT " > 6\n\t" \
+        "swap %[word], %[word]\n\t" \
+        ".endif\n\t" \
+        "1:\n\t" \
+        "ld.w %[next], [%[src]]+\n\t" \
+        ".if " #LEFT " <= 6\n\t" \
+        "ld.ub %[neighbor], %[next]\n\t" \
+        "srl %[neighbor], 8 - " #LEFT "\n\t" \
+        "swap %[word], %[word]\n\t" \
+        "sll %[word], " #LEFT "\n\t" \
+        ".else\n\t" \
+        "swap %[next], %[next]\n\t" \
+        "ld.w %[neighbor], %[next]\n\t" \
+        ".rept " #RIGHT " / 8\n\t" \
+        "srl %[neighbor], 8\n\t" \
+        ".endr\n\t" \
+        "srl %[neighbor], " #RIGHT " - (" #RIGHT " / 8) * 8\n\t" \
+        ".rept " #LEFT " / 8\n\t" \
+        "sll %[word], 8\n\t" \
+        ".endr\n\t" \
+        "sll %[word], " #LEFT " - (" #LEFT " / 8) * 8\n\t" \
+        ".endif\n\t" \
+        "or %[word], %[neighbor]\n\t" \
+        "swap %[word], %[word]\n\t" \
+        "ld.w [%[out]]+, %[word]\n\t" \
+        "sub %[words], 1\n\t" \
+        "jrne.d 1b\n\t" \
+        "ld.w %[word], %[next]" \
+        : [word]"=&r"(word),[next]"=&r"(next),[neighbor]"=&r"(neighbor), \
+          [src]"+&r"(src),[out]"+&r"(out),[words]"+&r"(words) \
+        : : "memory","cc"); \
 }
+GB_NATIVE_SHIFT_COPY2(1,2,30)
+GB_NATIVE_SHIFT_COPY2(2,4,28)
+GB_NATIVE_SHIFT_COPY2(3,6,26)
+GB_NATIVE_SHIFT_COPY2(5,10,22)
+GB_NATIVE_SHIFT_COPY2(6,12,20)
+GB_NATIVE_SHIFT_COPY2(7,14,18)
+GB_NATIVE_SHIFT_COPY2(9,18,14)
+GB_NATIVE_SHIFT_COPY2(10,20,12)
+GB_NATIVE_SHIFT_COPY2(11,22,10)
+GB_NATIVE_SHIFT_COPY2(13,26,6)
+GB_NATIVE_SHIFT_COPY2(14,28,4)
+GB_NATIVE_SHIFT_COPY2(15,30,2)
+#undef GB_NATIVE_SHIFT_COPY2
 #else
+GB_SHIFTED_COPY2(1,0,2)
 GB_SHIFTED_COPY2(2,0,4)
-#endif
 GB_SHIFTED_COPY2(3,0,6)
+GB_SHIFTED_COPY2(5,8,2)
+GB_SHIFTED_COPY2(6,8,4)
+GB_SHIFTED_COPY2(7,8,6)
+GB_SHIFTED_COPY2(9,16,2)
+GB_SHIFTED_COPY2(10,16,4)
+GB_SHIFTED_COPY2(11,16,6)
+GB_SHIFTED_COPY2(13,24,2)
+GB_SHIFTED_COPY2(14,24,4)
+GB_SHIFTED_COPY2(15,24,6)
+#endif
 #if defined(GB_ENABLE_NATIVE_BYTE_PHASE_COPY) && !defined(GB_HOST)
 /* The source words and destination are aligned. Byte reversal moves an
  * isolated byte across a word without three consecutive eight-bit shifts. */
@@ -647,15 +691,6 @@ GB_SHIFTED_COPY2(4,8,0)
 GB_SHIFTED_COPY2(8,16,0)
 GB_SHIFTED_COPY2(12,24,0)
 #endif
-GB_SHIFTED_COPY2(5,8,2)
-GB_SHIFTED_COPY2(6,8,4)
-GB_SHIFTED_COPY2(7,8,6)
-GB_SHIFTED_COPY2(9,16,2)
-GB_SHIFTED_COPY2(10,16,4)
-GB_SHIFTED_COPY2(11,16,6)
-GB_SHIFTED_COPY2(13,24,2)
-GB_SHIFTED_COPY2(14,24,4)
-GB_SHIFTED_COPY2(15,24,6)
 #undef GB_SHIFTED_COPY2
 
 #if defined(GB_ENABLE_WORLD_BACKGROUND) && defined(GB_ENABLE_CIRCULAR_WORLD_COPY)
@@ -878,11 +913,17 @@ static __attribute__((noinline)) void packed_world_track_map(PackedWorldChanges 
         const uint8_t *tiles,uint32_t version){
     unsigned count=0;
     if(changes->generation==packed_world_map_generation){
-        for(unsigned column=0;column<32;column++){
-            if(changes->tiles[column]!=tiles[column]){
-                if(count==PACKED_WORLD_MAX_CHANGES){count++;break;}
-                changes->columns[count++]=(uint8_t)column;
+        for(unsigned column=0;column<32;column+=2){
+#ifdef GB_ENABLE_ALIGNED_TILE_ROWS
+            unsigned before=*(const gb_video_half_t *)(changes->tiles+column);
+            unsigned after=*(const gb_video_half_t *)(tiles+column);
+            if(before==after)continue;
+#endif
+            for(unsigned byte=column;byte<column+2;byte++)if(changes->tiles[byte]!=tiles[byte]){
+                if(count<PACKED_WORLD_MAX_CHANGES)changes->columns[count]=(uint8_t)byte;
+                count++;
             }
+            if(count>PACKED_WORLD_MAX_CHANGES)break;
         }
     }else count=PACKED_WORLD_MAX_CHANGES+1;
     memcpy(changes->tiles,tiles,32);
@@ -901,6 +942,7 @@ static __attribute__((noinline)) void packed_world_track_map(PackedWorldChanges 
 #endif
 #ifdef GB_PACKED_WORLD_TILE_HISTORY
     changes->changed_tiles.now=0;
+    changes->distinct_count=0;
 #endif
 }
 
@@ -920,6 +962,22 @@ static __attribute__((noinline)) unsigned packed_world_watch_tile(PackedWorldCha
 }
 
 #ifdef GB_PACKED_WORLD_TILE_HISTORY
+static __attribute__((noinline)) void packed_world_index_map(PackedWorldChanges *map){
+    uint32_t bit=1;
+    unsigned count=0;
+    for(unsigned column=0;column<32;column++,bit<<=1){
+        unsigned tile=map->tiles[column];
+        if(!packed_tile_columns[tile])map->distinct_tiles[count++]=(uint8_t)tile;
+        packed_tile_columns[tile]|=bit;
+    }
+    for(unsigned index=0;index<count;index++){
+        unsigned tile=map->distinct_tiles[index];
+        map->distinct_columns[index]=packed_tile_columns[tile];
+        packed_tile_columns[tile]=0;
+    }
+    map->distinct_count=(uint8_t)count;
+}
+
 static __attribute__((noinline)) const PackedWorldTileChanges *packed_world_recent_tile_changes(
         PackedWorldChanges *map,unsigned mode,uint32_t before){
     PackedWorldTileChanges *changes=&map->changed_tiles;
@@ -927,16 +985,20 @@ static __attribute__((noinline)) const PackedWorldTileChanges *packed_world_rece
     if(changes->before==before&&changes->now==now&&changes->mode==mode)return changes;
     const uint32_t *history=packed_world_tile_history[mode];
     unsigned active=packed_world_tile_runs[mode].tile,count=0;
-    for(unsigned column=0;column<32;column++){
-        unsigned tile=map->tiles[column];
-        if(tile!=active&&history[tile]<=before)continue;
-        if(count==PACKED_WORLD_MAX_CHANGES){count++;break;}
-        changes->columns[count++]=(uint8_t)column;
+    if(!map->distinct_count)packed_world_index_map(map);
+    uint32_t columns=0;
+    for(unsigned index=0;index<map->distinct_count;index++){
+        unsigned tile=map->distinct_tiles[index];
+        if(tile==active||history[tile]>before)columns|=map->distinct_columns[index];
+    }
+    while(columns&&count<PACKED_WORLD_MAX_CHANGES){
+        changes->columns[count++]=(uint8_t)__builtin_ctz(columns);
+        columns&=columns-1;
     }
     changes->before=before;
     changes->now=now;
     changes->mode=(uint8_t)mode;
-    changes->count=(uint8_t)count;
+    changes->count=(uint8_t)(count+(columns!=0));
     return changes;
 }
 
@@ -1119,6 +1181,7 @@ static __attribute__((noinline)) const uint8_t *packed_world_row(struct gb_s *g,
         if(old_prefix&&!prefix){
             packed_world_build_tail(g,words,map,row,mode);
             tag->key=(uint16_t)key;
+            packed_world_row_changed(index);
         }
         return (const uint8_t *)words;
     }
@@ -1177,6 +1240,38 @@ static __attribute__((noinline)) const uint8_t *packed_world_row(struct gb_s *g,
     packed_world_row_changed(index);
     return (const uint8_t *)words;
 }
+#if defined(GB_SCROLL_WORLD_BANDS) && defined(GB_ENABLE_INCREMENTAL_WORLD_ROWS)
+/* A full band shares the same old map version. Apply each column edit to all
+ * scanlines once, then publish the new version for both viewport paths. */
+static __attribute__((noinline)) unsigned packed_world_repair_band(struct gb_s *g,unsigned band,
+        unsigned key,uint32_t version){
+    PackedWorldChanges *changes=packed_world_changes+band;
+    if(changes->generation!=packed_world_map_generation||changes->after!=version)
+        packed_world_track_map(changes,g->vram+VRAM_BMAP_1+band*32,version);
+    if(changes->before!=packed_scroll_bands[band].version||changes->count>PACKED_WORLD_MAX_CHANGES)return 0;
+    unsigned mode=(key>>8)&1,first=band*8;
+    unsigned base=(mode?VRAM_TILES_1:VRAM_TILES_2)/2;
+    for(unsigned i=0;i<changes->count;i++){
+        unsigned column=changes->columns[i];
+        unsigned tile=base+(changes->tiles[column]^(mode?0:128))*8;
+        for(unsigned row=0;row<8;row++){
+            PackedTileRow *pixels=(PackedTileRow *)packed_world_pixels[first+row];
+            unsigned index=tile+row;
+            pixels[column]=packed_tile_valid[index]==packed_tile_epoch?
+                packed_tile_cache[index]:packed_decode_tile_row(g,index);
+        }
+    }
+    for(unsigned row=first;row<first+8;row++){
+        packed_world_tags[row].map_epoch=version;
+        packed_world_row_changed(row);
+        GB_RENDER_COUNT(6);
+    }
+    packed_scroll_bands[band].data=video_epoch[mode];
+    packed_scroll_bands[band].version=version;
+    packed_scroll_bands[band].key=key;
+    return 1;
+}
+#endif
 #if defined(GB_ENABLE_IDLE_VIDEO_PRIME) && defined(GB_CONSTANT_BG_PALETTE) && defined(GB_ENABLE_COMPACT_WORLD_ROWS)
 #define GB_IDLE_VIDEO_PRIME 1
 typedef struct {
@@ -1842,13 +1937,13 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
         struct gb_s *g,unsigned first,unsigned end,uint32_t key,unsigned flat,uint32_t window_key){
     unsigned window=window_key!=0;
     if(!window)packed_window_invalidate(first,end);
-    unsigned mode=(key>>(16+4))&1,x=window?0:(uint8_t)key;
+    unsigned mode=(key>>(16+4))&1,x=window?7u-(uint8_t)window_key:(uint8_t)key;
     unsigned y=window?g->display.window_clear:(uint8_t)((key>>8)+first);
     unsigned map=(window?key>>(16+6):key>>(16+3))&1,world_key=(key>>24)|(mode<<8);
     uint32_t tiles=video_epoch[mode];
 #if defined(GB_PACKED_WORLD_TILE_EPOCHS) && defined(GB_ENABLE_WORLD_TILE_BACKGROUND_REUSE)
     uint32_t reusable_tiles=0;
-    unsigned reusable_band=32;
+    unsigned reusable_band=32,reusable_result=0;
 #endif
 #ifdef GB_SOLID_TILE_SWEEP
     unsigned uniform=~0u;
@@ -1887,14 +1982,14 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
 #if defined(GB_PACKED_WORLD_TILE_EPOCHS) && defined(GB_ENABLE_WORLD_TILE_BACKGROUND_REUSE)
         if(!flat&&tag->tiles!=tiles&&tag->viewport==key&&tag->window==row_window&&same_map){
             unsigned band=y>>3;
-            /* A window tile-map row shares its tile dependencies across eight scanlines. */
-            if((window&&reusable_band==band&&reusable_tiles==tag->tiles)||
-                    packed_world_tiles_unchanged(map*32+band,map_version,
-                        packed_world_request(world_key,x,0,160),tag->tiles)){
+            /* A fixed viewport shares the same tile dependencies across a tile-map row. */
+            if(reusable_band!=band||reusable_tiles!=tag->tiles){
                 reusable_band=band;
                 reusable_tiles=tag->tiles;
-                tag->tiles=tiles;
+                reusable_result=packed_world_tiles_unchanged(map*32+band,map_version,
+                        packed_world_request(world_key,x,0,160),tag->tiles);
             }
+            if(reusable_result)tag->tiles=tiles;
         }
 #endif
         unsigned same_background=tag->tiles==tiles&&tag->viewport==key&&tag->window==row_window&&same_map;
@@ -2124,8 +2219,11 @@ static __attribute__((noinline)) void packed_scrolling_sweep(struct gb_s *g,unsi
         if(run>end-line)run=end-line;
         unsigned stop=line+run;
         uint32_t version=map_versions[y>>3];
-        unsigned known=packed_scroll_bands[band].data==tiles&&
-            packed_scroll_bands[band].version==version&&packed_scroll_bands[band].key==world_key;
+        unsigned same_band=packed_scroll_bands[band].data==tiles&&packed_scroll_bands[band].key==world_key;
+        unsigned known=same_band&&packed_scroll_bands[band].version==version;
+#ifdef GB_ENABLE_INCREMENTAL_WORLD_ROWS
+        if(!known&&same_band&&run==8)known=packed_world_repair_band(g,band,world_key,version);
+#endif
 #if defined(GB_NATIVE_VIEWPORT_COPY) && defined(GB_HALF_BYTE_WORLD_ROWS)
         unsigned half_warm=0;
         if(known&&wide&&half&&run==8){
@@ -2254,7 +2352,7 @@ static __attribute__((noinline)) void packed_scrolling_sweep(struct gb_s *g,unsi
 }
 #endif
 
-static __attribute__((noinline)) void packed_background_sweep(struct gb_s *g,unsigned first,unsigned end,uint32_t key){
+static __attribute__((noinline)) void packed_draw_background_sweep(struct gb_s *g,unsigned first,unsigned end,uint32_t key){
 #ifdef GB_SCROLL_SWEEP_DIRECT
     if((background_tags[first].viewport^key)&65535u){
         packed_scrolling_sweep(g,first,end,key,144u<<8);
@@ -2281,63 +2379,75 @@ static unsigned packed_window_sprite_version(struct gb_s *g,unsigned line){
     return (counts[0]|counts[1])?packed_sprite_sweep:0;
 }
 
-/* A band describes the pixels already composed for eight screen rows. A
- * shifted window can draw from two tile-map rows in one screen band. */
-static __attribute__((noinline)) void packed_full_window_sweep(struct gb_s *g,unsigned first,unsigned end,
-        uint32_t key,unsigned window_pos){
-    unsigned aligned_first=(first+7)&~7u,stop=end&~7u;
+/* Both planes retain the completed pixels for unchanged screen bands. */
+static inline void packed_draw_plane(struct gb_s *g,unsigned first,unsigned end,uint32_t key,uint32_t window_pos){
+    if(window_pos)packed_draw_full_window(g,first,end,key,window_pos);
+    else packed_draw_background_sweep(g,first,end,key);
+}
+
+static __attribute__((noinline)) void packed_plane_band_sweep(struct gb_s *g,unsigned first,unsigned end,
+        uint32_t key,uint32_t window_pos){
+    unsigned aligned_first=(first+7)&~7u,stop=end&~7u,window=window_pos!=0;
     if(aligned_first>=stop||!packed_sprite_sweep){
         packed_window_invalidate(first,end);
-        packed_draw_full_window(g,first,end,key,window_pos);
+        packed_draw_plane(g,first,end,key,window_pos);
         return;
     }
     if(first<aligned_first){
         packed_window_invalidate(first,aligned_first);
-        packed_draw_full_window(g,first,aligned_first,key,window_pos);
+        packed_draw_plane(g,first,aligned_first,key,window_pos);
         first=aligned_first;
     }
-    unsigned y=g->display.window_clear,mode=(key>>20)&1,map=(key>>22)&1;
+    unsigned mode=(key>>20)&1,map=(key>>(window?22:19))&1;
+    unsigned y=window?g->display.window_clear:(uint8_t)((key>>8)+first);
+    unsigned valid=packed_window_band_mask(first,stop);
     uint32_t tiles=video_epoch[mode],matches=0;
 #ifdef GB_PACKED_WORLD_TILE_EPOCHS
-    unsigned world_key=(key>>24)|(mode<<8);
+    unsigned x=window?7u-(uint8_t)window_pos:(uint8_t)key;
+    unsigned world=packed_world_request((key>>24)|(mode<<8),x,0,160);
 #endif
-    key&=0xffff0000u;
+    if(window)key&=0xffff0000u;
     for(unsigned line=first;line<stop;line+=8,y=(y+8)&255u){
         unsigned index=line>>3,bit=1u<<index,first_band=y>>3,last_band=((y+7)&255u)>>3;
-        uint32_t window=window_pos|(y<<16),first_map=map_epoch[map][first_band],last_map=map_epoch[map][last_band];
+        uint32_t position=window?window_pos|(y<<16):0;
+        uint32_t first_map=map_epoch[map][first_band],last_map=map_epoch[map][last_band];
         uint32_t sprites=packed_window_sprite_version(g,line);
         PackedFullWindowBand *cached=packed_full_window_bands+index;
-        if((packed_full_window_valid&bit)&&cached->viewport==key&&cached->window==window&&
+        if((packed_full_window_valid&bit)&&cached->viewport==key&&cached->window==position&&
                 cached->sprites==sprites&&cached->first_map==first_map&&cached->last_map==last_map&&
                 (cached->tiles==tiles
 #ifdef GB_PACKED_WORLD_TILE_EPOCHS
-                ||(packed_world_tiles_unchanged(map*32+first_band,first_map,
-                    packed_world_request(world_key,0,0,160),cached->tiles)&&
-                    (first_band==last_band||packed_world_tiles_unchanged(map*32+last_band,last_map,
-                        packed_world_request(world_key,0,0,160),cached->tiles)))
+                ||(packed_world_tiles_unchanged(map*32+first_band,first_map,world,cached->tiles)&&
+                    (first_band==last_band||packed_world_tiles_unchanged(map*32+last_band,last_map,world,cached->tiles)))
 #endif
                 ))matches|=bit;
-        *cached=(PackedFullWindowBand){key,window,first_map,last_map,tiles,sprites};
-        packed_full_window_valid|=bit;
+        *cached=(PackedFullWindowBand){key,position,first_map,last_map,tiles,sprites};
     }
     while(first<stop){
         unsigned start=first,skip=matches&(1u<<(first>>3));
         do{first+=8;}while(first<stop&&!!(matches&(1u<<(first>>3)))==!!skip);
         if(skip){
-            g->display.window_clear+=(uint8_t)(first-start);
+            if(window)g->display.window_clear+=(uint8_t)(first-start);
             g->hram_io[IO_LY]=(uint8_t)(first-1);
             if(first==144){
                 GB_PHASE_START(pack_start);
                 publish_line(143);
                 GB_PHASE_ADD(pack,pack_start);
             }
-        }else packed_draw_full_window(g,start,first,key,window_pos);
+        }else packed_draw_plane(g,start,first,key,window_pos);
     }
+    /* Background writers may have invalidated these bands while drawing. */
+    packed_full_window_valid|=valid;
     if(stop<end){
         packed_window_invalidate(stop,end);
-        packed_draw_full_window(g,stop,end,key,window_pos);
+        packed_draw_plane(g,stop,end,key,window_pos);
     }
 }
+
+static inline void packed_full_window_sweep(struct gb_s *g,unsigned first,unsigned end,uint32_t key,unsigned window_pos){
+    packed_plane_band_sweep(g,first,end,key,0x01000000u|window_pos);
+}
+
 #else
 static __attribute__((noinline)) void packed_full_window_sweep(struct gb_s *g,unsigned first,unsigned end,
         uint32_t key,unsigned window_pos){
@@ -2345,6 +2455,15 @@ static __attribute__((noinline)) void packed_full_window_sweep(struct gb_s *g,un
 }
 #endif
 #endif
+static inline void packed_background_sweep(struct gb_s *g,unsigned first,unsigned end,uint32_t key){
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    if(!((background_tags[first].viewport^key)&65535u)&&end-first>=8){
+        packed_plane_band_sweep(g,first,end,key,0);
+        return;
+    }
+#endif
+    packed_draw_background_sweep(g,first,end,key);
+}
 #endif
 
 /* Draw a range with no changes to VRAM, OAM, or display registers. The
@@ -2370,6 +2489,16 @@ static inline __attribute__((always_inline)) void packed_draw_fixed_range(struct
     (void)viewport;(void)window_pos;
 #endif
 #ifdef GB_HALT_BACKGROUND_SWEEP
+    unsigned window_start=window_pos>>8;
+    if((lcdc&(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE))==(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE)&&
+            (uint8_t)window_pos<=166&&first<window_start&&window_start<end){
+#ifdef GB_CONSTANT_BG_PALETTE
+        if(packed_flat_bg_palette((uint8_t)(row_key>>24)))packed_flat_background_sweep(g,first,window_start,row_key);
+        else
+#endif
+            packed_background_sweep(g,first,window_start,row_key);
+        first=window_start;
+    }
 #if defined(GB_SCROLL_SWEEP_DIRECT) && defined(GB_ENABLE_WINDOW_STRIP_SWEEP)
     unsigned batch_window=(background_tags[first].viewport^row_key)&65535u;
 #if defined(GB_ENABLE_STATIC_WINDOW_SWEEP) && defined(GB_OBJECT_SWEEP)
@@ -2379,7 +2508,7 @@ static inline __attribute__((always_inline)) void packed_draw_fixed_range(struct
 #ifdef GB_FULL_WINDOW_SWEEP
     unsigned wy=window_pos>>8;
     if((lcdc&(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE))==(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE)&&
-            (uint8_t)window_pos==7&&wy<end&&!packed_flat_bg_palette((uint8_t)(row_key>>24))){
+            (uint8_t)window_pos<=7&&wy<end&&!packed_flat_bg_palette((uint8_t)(row_key>>24))){
         if(first<wy){packed_background_sweep(g,first,wy,row_key);first=wy;}
         packed_full_window_sweep(g,first,end,row_key,window_pos);
     }else

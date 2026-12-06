@@ -17,6 +17,12 @@ int main(void){
         gb.hram_io[IO_LY]=(uint8_t)line;gb.hram_io[IO_LYC]=(uint8_t)(random_value()%154);
         gb.hram_io[IO_STAT]=(uint8_t)(0x80|mode|(line==gb.hram_io[IO_LYC]?4:0)|(n%4==1?8u<<(n%4):0));
         gb.hram_io[IO_IE]=(uint8_t)(n%4==2?TIMER_INTR:n%4==3?SERIAL_INTR:VBLANK_INTR);
+        if((n&4)&&line<LCD_HEIGHT){
+            unsigned compare=line+1+(n%11);
+            gb.hram_io[IO_LYC]=(uint8_t)(compare>LCD_HEIGHT?LCD_HEIGHT:compare);
+            gb.hram_io[IO_STAT]=(uint8_t)(0x80|mode|STAT_LYC_INTR);
+            if(n&8)gb.hram_io[IO_IE]|=LCDC_INTR;
+        }
         gb.hram_io[IO_IF]=0;gb.hram_io[IO_TAC]=(uint8_t)(n%4==2?5:0);gb.hram_io[IO_SC]=(uint8_t)(n%4==3?0x81:0);
         gb.hram_io[IO_TIMA]=(uint8_t)(240+random_value()%16);gb.hram_io[IO_TMA]=(uint8_t)random_value();
         gb.hram_io[IO_DIV]=(uint8_t)random_value();gb.hram_io[IO_SCX]=(uint8_t)random_value();gb.hram_io[IO_SCY]=(uint8_t)random_value();
