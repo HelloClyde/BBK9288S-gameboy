@@ -76,6 +76,7 @@ def block_template(opcode, body, cycles, byte_count, operand_words):
 
 def main():
     out=[];handlers={};cycle_counts={};event_targets=[];post_entries={};terminal_entries={};serial=0
+    repeat_min_steps=40
     post_memory_entries=set()
     def emit(text):
         for line in text.splitlines():
@@ -362,7 +363,7 @@ def main():
          '.if GB_NATIVE_PINNED_BANKS_ENABLED\njruge .Lngb_switch_page\n.else\njruge .Lngb_verify_map\n.endif')
     address(13,'gb_native_fixed_pages')
     emit('ld.w %r12, %r11\nsll %r12, 2\nadd %r13, %r12\nld.w %r8, [%r13]\nld.w %r12, %r8\nand %r12, 1')
-    emit('jreq .Lngb_verify_map\nand %r8, -2\nld.w %r13, 0\njp .Lngb_decode_commit')
+    emit('jreq .Lngb_verify_map\nand %r8, -2\njp .Lngb_decode_commit')
     emit('.if GB_NATIVE_PINNED_BANKS_ENABLED\n.Lngb_switch_page:\next 72\nld.w %r13, [%r0]')
     compare_positive(13,63)
     emit('jrugt .Lngb_verify_map\nld.w %r12, %r13\nsll %r12, 6\nadd %r12, %r11\nsll %r12, 2')
@@ -373,7 +374,7 @@ def main():
     emit('.if GB_NATIVE_FIXED_DECODE_PAGES_ENABLED\next 1\ncmp %r11, 0\njruge .Lngb_decode_banked')
     address(13,'gb_native_fixed_pages')
     emit('ld.w %r12, %r11\nsll %r12, 2\nadd %r13, %r12\nld.w %r8, [%r13]\ncmp %r8, 0')
-    emit('jreq .Lngb_decode_slow\nld.w %r13, 0\njp .Lngb_decode_commit\n.Lngb_decode_banked:')
+    emit('jreq .Lngb_decode_slow\njp .Lngb_decode_commit\n.Lngb_decode_banked:')
     emit('ext 72\nld.w %r13, [%r0]\n.else')
     emit('ld.w %r13, 0\next 1\ncmp %r11, 0\njrult .Lngb_decode_fixed\next 72\nld.w %r13, [%r0]\n.Lngb_decode_fixed:\n.endif')
     # The chosen bank has 64 slots after the regular 512-page cache.
@@ -386,7 +387,7 @@ def main():
     emit('add %r14, %r12\nld.w %r14, [%r14]\nld.w %r8, %r13\nsll %r8, 7\nadd %r8, %r11\nadd %r8, 1\ncmp %r14, %r8\njrne .Lngb_decode_slow')
     # Four-byte tag offset times 520 gives the 260-entry page displacement.
     emit('ld.w %r8, %r12\nsll %r8, 9\nsll %r12, 3\nadd %r8, %r12\next 80\nld.w %r14, [%r0]\nadd %r8, %r14')
-    emit('.Lngb_decode_commit:\next 44\nld.w [%r0], %r11\next 48\nld.w [%r0], %r8\next 60\nld.w [%r0], %r13\nld.ub %r11, %r6\nsll %r11, 3\nadd %r8, %r11')
+    emit('.Lngb_decode_commit:\next 44\nld.w [%r0], %r11\next 48\nld.w [%r0], %r8\nld.ub %r11, %r6\nsll %r11, 3\nadd %r8, %r11')
     cache_pc()
     emit('.if GB_NATIVE_FAST_BRANCH_ENABLED\njp .Lngb_dispatch\n.else\njp .Lngb_fetch\n.endif')
     # A completed branch already resolved and compared the page number.
@@ -433,7 +434,7 @@ def main():
         emit('ext 24\nld.w %r11, [%r0]\n.endif')
 
     emit('.if GB_NATIVE_VRAM_ENABLED\n.Lngb_vram_store:');mask(11,8191)
-    emit('ext 24\nld.w [%r0], %r11\next 68\nld.w [%r0], %r12\next 64\nld.w %r13, [%r0]\nadd %r13, %r11\nld.ub %r11, [%r13]\ncmp %r11, %r12\njreq .Lvram_success')
+    emit('ext 64\nld.w %r13, [%r0]\nadd %r13, %r11\nld.ub %r13, [%r13]\ncmp %r13, %r12\njreq .Lvram_success\next 24\nld.w [%r0], %r11\next 68\nld.w [%r0], %r12')
     draw_barrier('.Lvram_fail')
     emit('ext 24\nld.w %r11, [%r0]')
     constant(12,0x1800);emit('cmp %r11, %r12\njruge .Lvram_map');constant(12,0x800)
@@ -445,10 +446,28 @@ def main():
     emit('.if GB_WORLD_TILE_EPOCHS_ENABLED');bump_video_epoch();publish_tile_group(1)
     emit('jp .Lvram_tile\n.else\njp .Lvram_one_epoch\n.endif\n.Lvram_signed:');address(12,'video_epoch')
     emit('.Lvram_one_epoch:');bump_video_epoch();publish_tile_group(0)
-    emit('.Lvram_tile:');mask(11,8190)
-    emit('sll %r11, 1');address(12,'packed_tile_valid');emit('add %r12, %r11\nld.w %r13, 0\nld.w [%r12], %r13\njp .Lvram_write\n.Lvram_map:\nsrl %r11, 5');mask(11,63)
+    emit('.Lvram_tile:\nsrl %r11, 1')
+    address(12,'packed_tile_valid');emit('add %r12, %r11\nld.w %r13, 0\nld.b [%r12], %r13\njp .Lvram_write\n.Lvram_map:\nsrl %r11, 5');mask(11,63)
     emit('sll %r11, 2');address(12,'map_epoch')
     emit('add %r12, %r11\nld.w %r13, [%r12]\ncmp %r13, -1\njreq .Lvram_fail\nadd %r13, 1\nld.w [%r12], %r13\n.Lvram_write:\next 24\nld.w %r11, [%r0]\next 64\nld.w %r13, [%r0]\nadd %r13, %r11\next 68\nld.w %r12, [%r0]\nld.b [%r13], %r12\n.Lvram_success:\nld.w %r11, 1\nret\n.Lvram_fail:\nld.w %r11, 0\nret\n.endif')
+    emit('.if GB_NATIVE_VRAM_COPY_LOOP_ENABLED\n.Lngb_vram_copy_loop:')
+    copy_fallback='.Lngb_op_0a'
+    emit('cmp %r9, 7');fail_if('ult',copy_fallback)
+    compare_positive(7,52);fail_if('ule',copy_fallback)
+    emit('ld.w %r11, %r4\nsrl %r11, 13\ncmp %r11, 4');fail_if('ne',copy_fallback)
+    draw_barrier(copy_fallback,preceding_cycles=8)
+    emit('ld.w %r11, %r2\nsrl %r11, 12\nsll %r11, 2\next 4\nld.w %r12, [%r0]\nadd %r12, %r11\nld.w %r12, [%r12]\ncmp %r12, 0')
+    fail_if('eq',copy_fallback)
+    emit('ld.w %r11, %r2');mask(11,4095)
+    emit('add %r12, %r11\nld.ub %r12, [%r12]\nld.w %r11, %r4\ncall .Lngb_vram_store\ncmp %r11, 0')
+    fail_if('eq',copy_fallback)
+    for reg,op in [(2,'add'),(3,'sub'),(4,'add')]:
+        emit(f'{op} %r{reg}, 1');mask(reg,65535)
+    emit('ld.w %r1, %r3\nsrl %r1, 8\nld.ub %r11, %r3\nor %r1, %r11\njreq .Lngb_vram_copy_end\nld.w %r10, 0\next 4\nld.w %r6, [%r8]\nsub %r9, 6')
+    finish(52,0,branch=True)
+    emit('.Lngb_vram_copy_end:');constant(10,128);arithmetic('add',8,64)
+    arithmetic('sub',7,48);arithmetic('sub',9,7);resume_after_budget()
+    emit('.endif')
     begin(0,4);finish(4)
     for op,pair in [(1,2),(0x11,3),(0x21,4),(0x31,5)]:
         begin(op,12);immediate16();emit(f'ld.w %r{pair}, %r11');finish(12,3)
@@ -808,17 +827,35 @@ def main():
         finish(cycle_counts[op],LENGTHS[op])
     emit('.endif')
     emit('.if GB_NATIVE_JOYPAD_ENABLED')
+    def joypad_value(tag=None):
+        # Match the portable core, using the current input byte rather than
+        # an input value cached when the instruction was decoded.
+        direction,store=(f'{tag}_direction',f'{tag}_store') if tag else (label(),label())
+        emit('ext 4\nld.w %r11, [%r8]\nld.ub %r11, [%r11]\nld.w %r12, %r1\nand %r12, 16')
+        emit(f'jreq {direction}\nand %r11, 15\njp {store}\n{direction}:\nsrl %r11, 4\n{store}:')
+        emit('or %r11, %r1\next 3\nor %r11, 0\next 20\nld.w %r12, [%r0]\nld.b [%r12], %r11')
+
     for op in (0xe0,0xea):
         target=f'.Lngb_joypad_{op:02x}'
         emit(target+':')
         event_guard(cycle_counts[op],target,post=True,memory=True,enabled='GB_NATIVE_JOYPAD_ENABLED')
-        # JOYP selection only changes its register value. Match the portable
-        # core, using the current input byte rather than caching pressed keys.
-        direction,store=label(),label()
-        emit('ext 4\nld.w %r11, [%r8]\nld.ub %r11, [%r11]\nld.w %r12, %r1\nand %r12, 16')
-        emit(f'jreq {direction}\nand %r11, 15\njp {store}\n{direction}:\nsrl %r11, 4\n{store}:')
-        emit('or %r11, %r1\next 3\nor %r11, 0\next 20\nld.w %r12, [%r0]\nld.b [%r12], %r11')
+        joypad_value()
         finish(cycle_counts[op],LENGTHS[op])
+        # Repeated JOYP reads following a selection all see the same latch.
+        # Keep their original timing and stop before the next CPU event.
+        for reads in (6,10):
+            cycles=cycle_counts[op]+12*reads
+            length=LENGTHS[op]+2*reads
+            tag=f'{target}_read_{reads}'
+            fallback=f'{tag}_fallback'
+            emit(f'{tag}:\ncmp %r9, {1+reads}\njrult {fallback}')
+            compare_positive(7,cycles);emit(f'jrle {fallback}')
+            joypad_value(tag)
+            emit('ld.w %r1, %r11');advance_pc(length);arithmetic('add',8,length*8)
+            arithmetic('sub',7,cycles);arithmetic('sub',9,1+reads);resume_after_budget()
+            emit(f'{fallback}:')
+            if reads==10:emit(f'jp {target}_read_6')
+            else:emit(f'.if GB_NATIVE_POST_MEMORY_EVENTS_ENABLED\njp {post_entries[target]}\n.else\njp {target}\n.endif')
     emit('.endif')
     emit('.if GB_NATIVE_MBC3_BANK_ENABLED\n.Lngb_ptr_mbc3:')
     event_guard(16,'.Lngb_ptr_mbc3',enabled='GB_NATIVE_MBC3_BANK_ENABLED')
@@ -827,15 +864,53 @@ def main():
     emit('ld.w %r11, %r1');mask(11,127)
     emit('cmp %r11, 0\njrne .Lmbc3_nonzero\nld.w %r11, 1\n.Lmbc3_nonzero:')
     emit('ext 4\nld.w %r12, [%r8]\nand %r11, %r12')
-    address(12,'bank_map')
-    emit('ld.w %r13, %r11\nsll %r13, 2\nadd %r12, %r13\nld.w %r13, [%r12]\ncmp %r13, 0')
-    fail_if('eq')
-    emit('ext 28\nld.w %r12, [%r0]\next 36\nld.h [%r12], %r11\next 72\nld.w [%r0], %r11')
-    emit('ext 4\nld.w %r12, [%r0]\next 16\nld.w [%r12], %r13')
-    constant(11,4096)
-    for offset in (20,24,28):
-        emit(f'add %r13, %r11\next {offset}\nld.w [%r12], %r13')
+    def mbc3_map_pointer(fallback):
+        address(12,'bank_map')
+        emit('ld.w %r13, %r11\nsll %r13, 2\nadd %r12, %r13\nld.w %r13, [%r12]\ncmp %r13, 0')
+        fail_if('eq',fallback)
+    def mbc3_commit_mapping():
+        emit('ext 28\nld.w %r12, [%r0]\next 36\nld.h [%r12], %r11\next 72\nld.w [%r0], %r11')
+        emit('ext 4\nld.w %r12, [%r0]\nadd %r12, 16\nld.w [%r12]+, %r13')
+        constant(11,4096)
+        for i in range(3):emit('add %r13, %r11\nld.w [%r12]'+('+' if i<2 else '')+', %r13')
+    mbc3_map_pointer('.Lngb_exit')
+    mbc3_commit_mapping()
     finish(16,3)
+    def mbc3_wrapper_guard(steps,cycles,push,fallback):
+        emit(f'cmp %r9, {steps}');fail_if('ult',fallback)
+        compare_positive(7,cycles);fail_if('ule',fallback)
+        emit('ld.w %r11, %r5');arithmetic('sub',11,0xc000+4*push)
+        compare_positive(11,0x1ffc);fail_if('ugt',fallback)
+        wram_base(14);emit('add %r14, %r11')
+    def mbc3_wrapper_mirror():
+        emit('ext 4\nld.w %r11, [%r8]');mask(11,255)
+        emit('ext 20\nld.w %r13, [%r0]\nadd %r13, %r11')
+    emit('.Lngb_mbc3_wrapper_call:')
+    mbc3_wrapper_guard(6,88,1,'.Lngb_op_f0')
+    emit('ext 4\nld.w %r11, [%r8]\nsrl %r11, 8');mask(11,255)
+    mbc3_map_pointer('.Lngb_op_f0')
+    mbc3_commit_mapping()
+    mbc3_wrapper_mirror()
+    emit('ld.ub %r11, [%r13]\next 3\nld.b [%r14], %r11\nld.w %r12, %r10')
+    mask(12,240)
+    emit('ext 2\nld.b [%r14], %r12')
+    pc_value(11)
+    emit('add %r11, 13\nld.b [%r14]+, %r11\nsrl %r11, 8\nld.b [%r14], %r11\next 4\nld.w %r6, [%r8]\nsrl %r6, 8\nld.w %r1, %r6')
+    mask(1,255)
+    emit('ld.b [%r13], %r1\nsrl %r6, 8\nsub %r5, 4\nsub %r9, 5')
+    finish(88,0,branch=True)
+    emit('.Lngb_mbc3_wrapper_return:')
+    mbc3_wrapper_guard(4,56,0,'.Lngb_op_f1')
+    emit('ext 1\nld.ub %r11, [%r14]');mask(11,127)
+    emit('cmp %r11, 0\njrne .Lmbc3_wrapper_nonzero\nld.w %r11, 1\n.Lmbc3_wrapper_nonzero:')
+    emit('ext 4\nld.w %r12, [%r8]\nsrl %r12, 8\nand %r11, %r12')
+    mbc3_map_pointer('.Lngb_op_f1')
+    mbc3_commit_mapping()
+    mbc3_wrapper_mirror()
+    emit('ld.ub %r12, [%r14]+\nld.ub %r1, [%r14]+');mask(12,240);mask(10,15)
+    emit('or %r10, %r12')
+    emit('ld.b [%r13], %r1\nld.ub %r6, [%r14]+\nld.ub %r11, [%r14]\nsll %r11, 8\nor %r6, %r11\nadd %r5, 4\nsub %r9, 3')
+    finish(56,0,branch=True)
     emit('.endif')
     def bit_reader_transform():
         # R11 is the counter address, R12 its current byte, R13 the packed
@@ -1150,8 +1225,21 @@ def main():
             taken=label()
             branch_if_guest(condition,taken)
             finish(8 if op<0x40 else 12,LENGTHS[op]);emit(taken+':')
-        emit('ext 4\nld.w %r11, [%r8]');advance_pc('%r11');emit('sll %r11, 3\nadd %r8, %r11')
+        emit('ext 4\nld.w %r11, [%r8]\n.if !GB_NATIVE_CURSOR_PC_ENABLED\nadd %r6, %r11\nsll %r11, 3\n.endif\nadd %r8, %r11')
         constant(11,cycle_counts[op]);emit('jp .Lngb_finish')
+    emit('.if GB_NATIVE_REPEAT_LOOP_ENABLED\n.Lngb_repeat_loop:')
+    # Checking a proof only pays when the slice can retire a whole loop.
+    compare_positive(9,repeat_min_steps);fail_if('ult','.Lngb_near_18')
+    ready=label();compare_positive(7,repeat_min_steps*4)
+    emit(f'jrgt {ready}\njp .Lngb_near_18\n{ready}:')
+    pc_value(6);save_cpu()
+    emit('ext 8\nld.w %r11, [%r0]\nsub %r11, %r7\next 16\nld.w [%r0], %r11\n'
+         'ext 32\nld.w [%r0], %r9\nld.w %r6, %r0\ncall gb9288_native_repeat_bridge\njp .Lngb_reload')
+    for op,condition in near_jumps[1:5]:
+        emit(f'.Lngb_repeat_loop_{op:02x}:')
+        branch_if_guest(condition,'.Lngb_repeat_loop')
+        emit(f'jp .Lngb_near_{op:02x}')
+    emit('.endif')
     def finish_stack_rows(pairs):
         size=pairs*2
         emit(f'add %r5, {size}\nld.ub %r11, %r4\nadd %r11, {size}\nld.ub %r11, %r11')
@@ -1390,28 +1478,43 @@ def main():
     emit('.long .Lngb_push_byte_0, .Lngb_push_byte_1, .Lngb_push_byte_2')
     emit('.endif')
     emit('.if GB_NATIVE_INDEXED_RECORD_ENABLED')
-    for pair in (0,1):
-        cycles=176+28*pair
-        ops=16+4*pair
-        emit(f'.Lngb_indexed_record_{pair}:\ncmp %r9, {ops}')
-        fail_if('ult','.Lngb_op_c5')
-        compare_positive(7,cycles);fail_if('ule','.Lngb_op_c5')
-        # R12 points to SP-4, the bottom of the wrapper's two stack pushes.
-        emit('ld.w %r11, %r5');constant(14,0xc004);emit('sub %r11, %r14')
-        compare_positive(11,0x1ff8-pair);fail_if('ugt','.Lngb_op_c5')
+    def indexed_record(pair,through_call):
+        extra=2*through_call
+        cycles=176+28*pair+24*through_call
+        ops=16+4*pair+through_call
+        suffix='call_' if through_call else ''
+        fallback=f'.Lngb_indexed_record_call_fallback_{pair}' if through_call else '.Lngb_op_c5'
+        def bail(condition):
+            if through_call:emit(f'jr{condition} {fallback}')
+            else:fail_if(condition,fallback)
+
+        emit(f'.Lngb_indexed_record_{suffix}{pair}:\ncmp %r9, {ops}')
+        bail('ult')
+        compare_positive(7,cycles);bail('ule')
+        # R12 points to the bottom of both wrapper pushes. At a CALL site
+        # the caller's return slot also has to fit in the same WRAM range.
+        emit('ld.w %r11, %r5');constant(14,0xc004+extra);emit('sub %r11, %r14')
+        compare_positive(11,0x1ff8-pair);bail('ugt')
         wram_base(12);emit('add %r12, %r11\next 6\nld.ub %r13, [%r12]\nsll %r13, 2')
         mask(13,255)
-        emit('ext 4\nld.w %r11, [%r8]\nadd %r11, %r13')
-        constant(14,0xc000);emit('cmp %r11, %r14');fail_if('ult','.Lngb_op_c5')
-        emit(f'ld.w %r14, %r5\nsub %r14, {4+pair}\ncmp %r11, %r14')
-        fail_if('uge','.Lngb_op_c5')
+        emit('ext 4\nld.w %r11, [%r8]')
+        if through_call:emit('ld.uh %r11, %r11')
+        emit('add %r11, %r13')
+        constant(14,0xc000);emit('cmp %r11, %r14');bail('ult')
+        emit(f'ld.w %r14, %r5\nsub %r14, {4+extra+pair}\ncmp %r11, %r14')
+        bail('uge')
         # The checked record is below the stack frame and inside WRAM.
         # The final ADD HL,BC keeps the zero flag of the last SLA C.
         zero_flags(13,10)
         emit('ext 4\nld.w %r14, [%r8]\nxor %r14, %r13\nxor %r14, %r11\nsrl %r14, 7')
         mask(14,32);emit('or %r10, %r14\nld.w %r4, %r11')
         wram_base(14);mask(11,8191);emit('add %r14, %r11')
-        pc_value(11);emit(f'add %r11, {9+2*pair}\nld.b [%r12], %r11\nsrl %r11, 8')
+        pc_value(11)
+        if through_call:
+            emit('add %r11, 3\next 4\nld.b [%r12], %r11\nsrl %r11, 8\next 5\nld.b [%r12], %r11')
+            emit('ext 4\nld.w %r11, [%r8]\nsrl %r11, 16')
+        else:emit(f'add %r11, {9+2*pair}')
+        emit('ld.b [%r12], %r11\nsrl %r11, 8')
         emit('ext 1\nld.b [%r12], %r11\next 2\nld.b [%r12], %r2')
         emit('ld.w %r13, %r2\nsrl %r13, 8\next 3\nld.b [%r12], %r13')
         emit('ext 7\nld.ub %r1, [%r12]')
@@ -1419,11 +1522,21 @@ def main():
             emit('ext 8\nld.ub %r3, [%r12]\nld.b [%r14]+, %r3\nadd %r4, 2')
         else:mask(3,255)
         emit('ld.b [%r14], %r1\nld.w %r13, %r1\nsll %r13, 8\nor %r3, %r13')
-        emit('ext 4\nld.ub %r6, [%r12]\next 5\nld.ub %r11, [%r12]')
-        emit('sll %r11, 8\nor %r6, %r11\nadd %r5, 2')
-        arithmetic('sub',9,ops-1);finish(cycles,0)
+        if through_call:
+            advance_pc(3);emit('add %r8, 24')
+            arithmetic('sub',7,cycles);arithmetic('sub',9,ops);resume_after_budget()
+            emit(f'{fallback}:\njp .Lngb_wram_call_fallback')
+        else:
+            emit('ext 4\nld.ub %r6, [%r12]\next 5\nld.ub %r11, [%r12]')
+            emit('sll %r11, 8\nor %r6, %r11\nadd %r5, 2')
+            arithmetic('sub',9,ops-1);finish(cycles,0)
+    for pair in (0,1):indexed_record(pair,False)
     emit('.balign 4\n.globl gb9288_native_indexed_record_dispatch\ngb9288_native_indexed_record_dispatch:')
-    emit('.long .Lngb_indexed_record_0, .Lngb_indexed_record_1\n.endif')
+    emit('.long .Lngb_indexed_record_0, .Lngb_indexed_record_1')
+    emit('.if GB_NATIVE_WRAM_CALLS_ENABLED')
+    for pair in (0,1):indexed_record(pair,True)
+    emit('.balign 4\n.globl gb9288_native_indexed_record_call_dispatch\ngb9288_native_indexed_record_call_dispatch:')
+    emit('.long .Lngb_indexed_record_call_0, .Lngb_indexed_record_call_1\n.endif\n.endif')
     emit('.if GB_NATIVE_STAT_WAIT_ENABLED\n.Lngb_stat_wait:')
     emit('cmp %r9, 3');fail_if('ult','.Lngb_op_f0')
     compare_positive(7,32);fail_if('ule','.Lngb_op_f0')
@@ -1515,6 +1628,30 @@ def main():
     emit('xor %r13, %r3\nxor %r13, %r12\nsrl %r13, 7');mask(13,32)
     emit('srl %r12, 8\nsrl %r12, 4\nand %r12, 16\nand %r10, 15\nor %r10, %r13\nor %r10, %r12')
     emit('cmp %r9, 0\njreq .Lngb_exit\n.Lngb_stride_fill_fallback:\njp .Lngb_op_bd\n.endif')
+    emit('.if GB_NATIVE_SHIFT_SUBTRACT_ENABLED\n.Lngb_shift_subtract:')
+    division_fallback='.Lngb_shift_subtract_fallback'
+    emit(f'cmp %r9, 19\njrult {division_fallback}')
+    compare_positive(7,156)
+    emit(f'jrle {division_fallback}')
+    call_stack(-2,division_fallback)
+    # R12 points to the two PUSH bytes. The saved counter must be independent.
+    emit('ext 4\nld.w %r13, [%r8]\nld.w %r11, %r13\nsub %r11, %r12\ncmp %r11, 1')
+    emit(f'jrule {division_fallback}\nld.b [%r13], %r1')
+    # Four rotations shift BC:HL left by one bit and pass the top bit to SBC.
+    emit('ld.w %r11, %r4\nsrl %r11, 15\nsll %r4, 1\nsrl %r10, 4\nand %r10, 1\nor %r4, %r10\nld.uh %r4, %r4')
+    emit('ld.w %r14, %r2\nsrl %r14, 15\nsll %r2, 1\nor %r2, %r11\nld.uh %r2, %r2')
+    emit('ld.b [%r12]+, %r2\nld.w %r11, %r2\nsrl %r11, 8\nld.b [%r12], %r11')
+    emit('ld.w %r11, %r2\nsub %r11, %r3\nsub %r11, %r14\njrlt .Lngb_shift_subtract_borrow')
+    # The successful subtraction discards the stack value. Otherwise POP
+    # restores BC, which still holds the original shifted value here.
+    emit('ld.uh %r2, %r11\nld.w %r10, 16');arithmetic('sub',7,152)
+    emit('jp .Lngb_shift_subtract_count\n.Lngb_shift_subtract_borrow:\nld.w %r10, 0');arithmetic('sub',7,156)
+    emit('.Lngb_shift_subtract_count:\nsub %r1, 1\nld.ub %r1, %r1')
+    address(11,'pgb_dec_flags');emit('add %r11, %r1\nld.ub %r11, [%r11]\nor %r10, %r11')
+    emit('cmp %r1, 0\njrne .Lngb_shift_subtract_commit\nadd %r7, 4')
+    advance_pc(32);arithmetic('add',8,256)
+    emit('.Lngb_shift_subtract_commit:\nsub %r9, 19');resume_after_budget()
+    emit(f'{division_fallback}:\n.if GB_NATIVE_POST_MEMORY_EVENTS_ENABLED\njp {post_entries[pointer_handlers[0xea]]}\n.else\njp .Lngb_ptr_ea\n.endif\n.endif')
     emit('.if GB_NATIVE_STRIDED_TILE_COPY_ENABLED\n.Lngb_strided_tile:')
     # Retire one row while the 18 guest instructions fit before the next
     # event. The first two stack bytes and the destination must be WRAM.
@@ -1588,8 +1725,12 @@ def main():
     emit('.endif')
     emit('.if GB_NATIVE_JOYPAD_ENABLED\n.globl gb9288_native_joypad_dispatch\ngb9288_native_joypad_dispatch:')
     for op in (0xe0,0xea):post_dispatch(f'.Lngb_joypad_{op:02x}')
+    emit('.globl gb9288_native_joypad_read_dispatch\ngb9288_native_joypad_read_dispatch:')
+    for reads in (6,10):
+        for op in (0xe0,0xea):emit(f'.long .Lngb_joypad_{op:02x}_read_{reads}')
     emit('.endif')
-    emit('.if GB_NATIVE_MBC3_BANK_ENABLED\n.globl gb9288_native_mbc3_bank_dispatch\ngb9288_native_mbc3_bank_dispatch:\n.long .Lngb_ptr_mbc3\n.endif')
+    emit('.if GB_NATIVE_MBC3_BANK_ENABLED\n.globl gb9288_native_mbc3_bank_dispatch\ngb9288_native_mbc3_bank_dispatch:\n.long .Lngb_ptr_mbc3\n.globl gb9288_native_mbc3_wrapper_dispatch\ngb9288_native_mbc3_wrapper_dispatch:\n.long .Lngb_mbc3_wrapper_call,.Lngb_mbc3_wrapper_return\n.endif')
+    emit('.if GB_NATIVE_VRAM_COPY_LOOP_ENABLED\n.globl gb9288_native_vram_copy_dispatch\ngb9288_native_vram_copy_dispatch:\n.long .Lngb_vram_copy_loop\n.endif')
     emit('.if GB_NATIVE_BIT_READER_ENABLED\n.globl gb9288_native_bit_reader_dispatch\ngb9288_native_bit_reader_dispatch:\n.long .Lngb_bit_reader\n.endif')
     emit('.if GB_NATIVE_BIT_READER_CALL_ENABLED\n.globl gb9288_native_bit_reader_call_dispatch\ngb9288_native_bit_reader_call_dispatch:\n.long .Lngb_bit_reader_call\n.endif')
     emit('.if GB_NATIVE_NIBBLE_READ_ENABLED\n.globl gb9288_native_nibble_dispatch\ngb9288_native_nibble_dispatch:')
@@ -1615,6 +1756,8 @@ def main():
          '.globl gb9288_native_shift_add_dispatch\ngb9288_native_shift_add_dispatch:\n.long .Lngb_shift_add\n.endif')
     emit('.if GB_NATIVE_STRIDE_FILL_ENABLED\n.globl gb9288_native_stride_fill_dispatch\n'
          'gb9288_native_stride_fill_dispatch:\n.long .Lngb_stride_fill\n.endif')
+    emit('.if GB_NATIVE_SHIFT_SUBTRACT_ENABLED\n.globl gb9288_native_shift_subtract_dispatch\n'
+         'gb9288_native_shift_subtract_dispatch:\n.long .Lngb_shift_subtract\n.endif')
     emit('.if GB_NATIVE_STRIDED_TILE_COPY_ENABLED\n.globl gb9288_native_strided_tile_dispatch\n'
          'gb9288_native_strided_tile_dispatch:\n.long .Lngb_strided_tile\n.endif')
     emit('.if GB_NATIVE_WRAM_CALLS_ENABLED')
@@ -1637,6 +1780,10 @@ def main():
     emit('.endif')
     emit('.globl gb9288_native_near_dispatch\ngb9288_native_near_dispatch:')
     for op,_ in near_jumps:post_dispatch(f'.Lngb_near_{op:02x}')
+    emit('.if GB_NATIVE_REPEAT_LOOP_ENABLED\n.globl gb9288_native_repeat_dispatch\n'
+         'gb9288_native_repeat_dispatch:\n.long .Lngb_repeat_loop')
+    for op,_ in near_jumps[1:5]:emit(f'.long .Lngb_repeat_loop_{op:02x}')
+    emit('.endif')
     emit('.if GB_NATIVE_STACK_ROWS_ENABLED\n.globl gb9288_native_stack_rows_dispatch\n'
          'gb9288_native_stack_rows_dispatch:\n.long .Lngb_stack_rows\n.endif')
     emit('.if GB_NATIVE_STACK_ROW_PAIRS_ENABLED\n.globl gb9288_native_stack_row_pairs_dispatch\n'
@@ -1750,6 +1897,10 @@ def main():
              'defined(GB_ENABLE_NATIVE_EVENTS) && defined(GB_ENABLE_SHORT_EXTENSIONS) && !defined(GB_DISABLE_FAST_MEMORY)\n')
     header+='#define GB_NATIVE_STRIDE_FILL 1\nextern const uintptr_t gb9288_native_stride_fill_dispatch;\n'
     header+='__asm__(".equ GB_NATIVE_STRIDE_FILL_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_STRIDE_FILL_ENABLED,0\\n");\n#endif\n'
+    header+=('#if defined(GB_ENABLE_NATIVE_SHIFT_SUBTRACT) && defined(GB_ENABLE_FAST_FETCH) && '
+             'defined(GB_ENABLE_NATIVE_EVENTS) && defined(GB_ENABLE_SHORT_EXTENSIONS) && !defined(GB_DISABLE_FAST_MEMORY)\n')
+    header+='#define GB_NATIVE_SHIFT_SUBTRACT 1\nextern const uintptr_t gb9288_native_shift_subtract_dispatch;\n'
+    header+='__asm__(".equ GB_NATIVE_SHIFT_SUBTRACT_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_SHIFT_SUBTRACT_ENABLED,0\\n");\n#endif\n'
     header+=('#if defined(GB_ENABLE_NATIVE_STRIDED_TILE_COPY) && defined(GB_ENABLE_FAST_FETCH) && '
              'defined(GB_ENABLE_NATIVE_EVENTS) && defined(GB_ENABLE_SHORT_EXTENSIONS) && !defined(GB_DISABLE_FAST_MEMORY)\n')
     header+='#define GB_NATIVE_STRIDED_TILE_COPY 1\nextern const uintptr_t gb9288_native_strided_tile_dispatch;\n'
@@ -1793,7 +1944,7 @@ def main():
     header+='#define GB_NATIVE_DEFERRED_DRAW 1\nextern const uintptr_t gb9288_native_scroll_dispatch[2];\n'
     header+='__asm__(".equ GB_NATIVE_DEFERRED_DRAW_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_DEFERRED_DRAW_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_JOYPAD) && defined(GB_ENABLE_MAPPED_DECODE) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_LAZY_DECODE) && !defined(GB_DISABLE_FAST_MEMORY)\n'
-    header+='#define GB_NATIVE_JOYPAD 1\nextern const uintptr_t gb9288_native_joypad_dispatch[2];\n'
+    header+='#define GB_NATIVE_JOYPAD 1\nextern const uintptr_t gb9288_native_joypad_dispatch[2],gb9288_native_joypad_read_dispatch[4];\n'
     header+='__asm__(".equ GB_NATIVE_JOYPAD_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_JOYPAD_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_MAPPED_CART_RAM) && !defined(GB_DISABLE_FAST_MEMORY)\n__asm__(".equ GB_NATIVE_CART_RAM_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_CART_RAM_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_STACK_ROWS) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_NATIVE_VRAM) && defined(PEANUT_GB_PACKED_LCD)\n#define GB_NATIVE_STACK_ROWS 1\n__asm__(".equ GB_NATIVE_STACK_ROWS_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_STACK_ROWS_ENABLED,0\\n");\n#endif\n'
@@ -1825,7 +1976,13 @@ def main():
     header+='#if defined(GB_ENABLE_NATIVE_FAST_BRANCH) && defined(GB_ENABLE_MAPPED_DECODE) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_LAZY_DECODE) && defined(GB_ENABLE_TIGHT_DISPATCH) && defined(GB_ENABLE_NATIVE_EVENTS) && defined(GB_ENABLE_NATIVE_DELAY_SLOTS) && defined(GB_ENABLE_NATIVE_POST_STEP_EVENTS) && defined(GB_ENABLE_NATIVE_POST_MEMORY_EVENTS) && defined(GB_ENABLE_SHORT_EXTENSIONS)\n__asm__(".equ GB_NATIVE_FAST_BRANCH_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_FAST_BRANCH_ENABLED,0\\n");\n#endif\n'
     header+=('#if defined(GB_ENABLE_NATIVE_CURSOR_PC) && defined(GB_ENABLE_FAST_FETCH) && '
              'defined(GB_ENABLE_NATIVE_EVENTS) && !defined(GB_ENABLE_NATIVE_BLOCKS)\n')
-    header+='__asm__(".equ GB_NATIVE_CURSOR_PC_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_CURSOR_PC_ENABLED,0\\n");\n#endif\n'
+    header+='#define GB_NATIVE_CURSOR_PC 1\n__asm__(".equ GB_NATIVE_CURSOR_PC_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_CURSOR_PC_ENABLED,0\\n");\n#endif\n'
+    header+=('#if defined(GB_ENABLE_NATIVE_REPEAT_LOOP) && defined(GB_NATIVE_CURSOR_PC) && '
+             'defined(GB_ENABLE_MAPPED_DECODE) && defined(GB_ENABLE_LAZY_DECODE) && '
+             'defined(GB_ENABLE_NATIVE_PLAIN_DECODE) && defined(GB_ENABLE_NEAR_JUMPS) && '
+             '!defined(GB_DISABLE_FAST_MEMORY) && !defined(GB_ENABLE_NATIVE_JIT)\n')
+    header+=f'#define GB_NATIVE_REPEAT_LOOP 1\n#define GB_NATIVE_REPEAT_MIN_STEPS {repeat_min_steps}\n'
+    header+='extern const uintptr_t gb9288_native_repeat_dispatch[5];\n__asm__(".equ GB_NATIVE_REPEAT_LOOP_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_REPEAT_LOOP_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_FIXED_DECODE_PAGES) && defined(GB_ENABLE_MAPPED_DECODE) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_LAZY_DECODE)\n'
     header+='#define GB_NATIVE_FIXED_DECODE_PAGES 1\n__asm__(".equ GB_NATIVE_FIXED_DECODE_PAGES_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_FIXED_DECODE_PAGES_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_PINNED_DECODE_PAGES) && defined(GB_NATIVE_FIXED_DECODE_PAGES)\n'
@@ -1837,7 +1994,7 @@ def main():
              'defined(GB_NATIVE_PINNED_DECODE_PAGES) && defined(GB_ENABLE_LARGE_DECODE_CACHE) && !defined(GB_ENABLE_NATIVE_BLOCKS)\n')
     header+='#define GB_NATIVE_IDLE_SWITCH_DECODE 1\n__asm__(".equ GB_NATIVE_IDLE_SWITCH_DECODE_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_IDLE_SWITCH_DECODE_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_MBC3_BANK) && defined(GB_ENABLE_MAPPED_DECODE) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_LAZY_DECODE) && !defined(GB_DISABLE_FAST_MEMORY)\n'
-    header+='#define GB_NATIVE_MBC3_BANK 1\nextern const uintptr_t gb9288_native_mbc3_bank_dispatch;\n__asm__(".equ GB_NATIVE_MBC3_BANK_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_MBC3_BANK_ENABLED,0\\n");\n#endif\n'
+    header+='#define GB_NATIVE_MBC3_BANK 1\nextern const uintptr_t gb9288_native_mbc3_bank_dispatch,gb9288_native_mbc3_wrapper_dispatch[2];\n__asm__(".equ GB_NATIVE_MBC3_BANK_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_MBC3_BANK_ENABLED,0\\n");\n#endif\n'
     header+='#ifdef GB_ENABLE_NATIVE_BLOCKS\n__asm__(".equ GB_NATIVE_BLOCKS_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_BLOCKS_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_STACK_ACCESS) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_NATIVE_PLAIN_DECODE)\n'
     header+='#define GB_NATIVE_STACK_ACCESS 1\nextern const uintptr_t gb9288_native_stack_read_dispatch[11],gb9288_native_stack_write_dispatch[7];\n'
@@ -1845,12 +2002,14 @@ def main():
     header+='__asm__(".equ GB_NATIVE_STACK_ACCESS_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_STACK_ACCESS_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_INDEXED_RECORD) && defined(GB_ENABLE_FAST_FETCH) && defined(GB_ENABLE_NATIVE_PLAIN_DECODE)\n'
     header+='#define GB_NATIVE_INDEXED_RECORD 1\nextern const uintptr_t gb9288_native_indexed_record_dispatch[2];\n'
+    header+='#ifdef GB_NATIVE_WRAM_CALLS\nextern const uintptr_t gb9288_native_indexed_record_call_dispatch[2];\n#endif\n'
     header+='__asm__(".equ GB_NATIVE_INDEXED_RECORD_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_INDEXED_RECORD_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_STAT_WAIT) && defined(GB_NATIVE_DEFERRED_DRAW) && defined(GB_NATIVE_IDLE_SWITCH_DECODE) && defined(GB_ENABLE_NATIVE_PLAIN_DECODE)\n'
     header+='#define GB_NATIVE_STAT_WAIT 1\nextern const uintptr_t gb9288_native_stat_wait_dispatch;\n'
     header+='__asm__(".equ GB_NATIVE_STAT_WAIT_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_STAT_WAIT_ENABLED,0\\n");\n#endif\n'
     header+='#ifdef GB_ENABLE_SHORT_EXTENSIONS\n__asm__(".equ GB_NATIVE_SHORT_EXTENSIONS_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_SHORT_EXTENSIONS_ENABLED,0\\n");\n#endif\n'
     header+='#if defined(GB_ENABLE_NATIVE_VRAM) && defined(PEANUT_GB_PACKED_LCD)\n__asm__(".equ GB_NATIVE_VRAM_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_VRAM_ENABLED,0\\n");\n#endif\n'
+    header+='#if defined(GB_ENABLE_NATIVE_VRAM) && defined(GB_NATIVE_CURSOR_PC) && defined(GB_ENABLE_NATIVE_SHORT_SPECIAL_DECODE) && defined(GB_ENABLE_NATIVE_PLAIN_DECODE) && defined(GB_ENABLE_SLIM_DECODE) && defined(PEANUT_GB_PACKED_LCD) && defined(GB_ENABLE_SHORT_EXTENSIONS)\n#define GB_NATIVE_VRAM_COPY_LOOP 1\nextern const uintptr_t gb9288_native_vram_copy_dispatch;\n__asm__(".equ GB_NATIVE_VRAM_COPY_LOOP_ENABLED,1\\n");\n#else\n__asm__(".equ GB_NATIVE_VRAM_COPY_LOOP_ENABLED,0\\n");\n#endif\n'
     header+='#ifdef GB_PACKED_WORLD_TILE_EPOCHS\n__asm__(".equ GB_WORLD_TILE_EPOCHS_ENABLED,1\\n");\n#else\n__asm__(".equ GB_WORLD_TILE_EPOCHS_ENABLED,0\\n");\n#endif\n'
     header+='#ifdef GB_PACKED_WORLD_TILE_REPAIR\n__asm__(".equ GB_WORLD_TILE_REPAIR_ENABLED,1\\n");\n#else\n__asm__(".equ GB_WORLD_TILE_REPAIR_ENABLED,0\\n");\n#endif\n'
     header+='#ifdef GB_PACKED_WORLD_TILE_HISTORY\n__asm__(".equ GB_WORLD_TILE_HISTORY_ENABLED,1\\n");\n#else\n__asm__(".equ GB_WORLD_TILE_HISTORY_ENABLED,0\\n");\n#endif\n'

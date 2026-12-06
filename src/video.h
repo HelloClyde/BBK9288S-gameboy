@@ -13,9 +13,9 @@ enum {
 #else
     GB_VIDEO_GAME_BPP=4,
 #endif
-    GB_VIDEO_PITCH=80, GB_VIDEO_FRAME_BYTES=80*240,
-    GB_VIDEO_GAME_UI_BYTES=80*144, GB_VIDEO_GAME_PITCH=160*GB_VIDEO_GAME_BPP/8,
-    GB_VIDEO_GAME_BYTES=GB_VIDEO_GAME_PITCH*144,
+    GB_VIDEO_PITCH=80, GB_VIDEO_FRAME_BYTES=80*240, GB_VIDEO_GAME_LINES=144,
+    GB_VIDEO_GAME_UI_BYTES=80*GB_VIDEO_GAME_LINES, GB_VIDEO_GAME_PITCH=160*GB_VIDEO_GAME_BPP/8,
+    GB_VIDEO_GAME_BYTES=GB_VIDEO_GAME_PITCH*GB_VIDEO_GAME_LINES,
     GB_VIDEO_GAME_WORDS=GB_VIDEO_GAME_PITCH/4, GB_VIDEO_WORD_PIXELS=32/GB_VIDEO_GAME_BPP
 };
 
@@ -122,4 +122,24 @@ static __attribute__((noinline)) void gb_copy_video_words(
     while(words--)*dst++=*src++;
 #endif
 }
+#ifdef GB_ENABLE_DIRTY_LCD_ROWS
+/* The renderer supplies aligned 0/1 row marks for the completed buffer. */
+static __attribute__((noinline)) void gb_copy_game_rows(volatile gb_video_word_t *dst,
+        const gb_video_word_t *src,const uint8_t *rows){
+    const gb_video_word_t *groups=(const gb_video_word_t *)rows;
+    unsigned line=0;
+    while(line<GB_VIDEO_GAME_LINES){
+        if(!(line&3u)&&!groups[line>>2]){line+=4;continue;}
+        if(!rows[line]){line++;continue;}
+        unsigned first=line++;
+        while(line<GB_VIDEO_GAME_LINES){
+            if(!(line&3u)&&groups[line>>2]==0x01010101u){line+=4;continue;}
+            if(!rows[line])break;
+            line++;
+        }
+        gb_copy_video_words(dst+first*GB_VIDEO_GAME_WORDS,src+first*GB_VIDEO_GAME_WORDS,
+                            (line-first)*GB_VIDEO_GAME_WORDS);
+    }
+}
+#endif
 #endif

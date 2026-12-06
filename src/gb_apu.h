@@ -233,6 +233,18 @@ static unsigned gb_apu_noise_advance(unsigned state,unsigned count,unsigned narr
     }
 }
 
+static inline unsigned gb_apu_noise_wide_step(unsigned state,unsigned count){
+    unsigned feedback=state^(state>>1);
+    /* The low feedback bits extend the existing 15-bit state. Up to 14
+     * clocks can consume them before the new bits feed back into the LFSR. */
+    return ((state|(feedback<<15))>>count)&32767u;
+}
+
+static inline unsigned gb_apu_noise_wide_advance(unsigned state,unsigned count){
+    while(count>14){state=gb_apu_noise_wide_step(state,14);count-=14;}
+    return gb_apu_noise_wide_step(state,count);
+}
+
 static inline __attribute__((always_inline)) int gb_apu_tone_level(
         const int16_t *levels,uint32_t phase,unsigned phase_shift){
 #ifdef GB_HOST
@@ -267,37 +279,159 @@ static inline __attribute__((always_inline)) void gb_apu_tone_samples(GbApuVoice
     if(dc)*dc=offset;
 }
 
-/* The caller ends each batch at a register write or divider event. Phase
- * increments and output levels stay constant within that batch. */
-static void gb_apu_samples(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count){
-    unsigned active=apu->active;
+static __attribute__((noinline)) void gb_apu_pulse_samples(GbApu *apu,int16_t *out,unsigned count){
+    uint32_t phase0=apu->voice[0].phase,phase1=apu->voice[1].phase;
+    uint32_t step0=apu->voice[0].step,step1=apu->voice[1].step;
+    int16_t *end=out+count;
+    while(out!=end){
+        phase0+=step0;phase1+=step1;
+        *out++=(int16_t)(gb_apu_tone_level(apu->pulse_level[0],phase0,29)+
+                        gb_apu_tone_level(apu->pulse_level[1],phase1,29));
+    }
+    apu->voice[0].phase=phase0;
+    apu->voice[1].phase=phase1;
+}
+
+/* Mix both pulses and, when active, the wave in one pass. The high-pass
+ * filter must still advance once for every sample in chronological order. */
+static inline __attribute__((always_inline)) void gb_apu_filtered_pulses(GbApu *apu,
+        int16_t *out,unsigned count,unsigned wave){
+    uint32_t phase0=apu->voice[0].phase,phase1=apu->voice[1].phase;
+    uint32_t step0=apu->voice[0].step,step1=apu->voice[1].step;
+    uint32_t wave_phase=wave?apu->voice[2].phase:0,wave_step=wave?apu->voice[2].step:0;
+    int32_t dc=apu->dc;
+    int16_t *end=out+count;
+    while(out!=end){
+        phase0+=step0;
+        phase1+=step1;
+        int mix=gb_apu_tone_level(apu->pulse_level[0],phase0,29)+
+            gb_apu_tone_level(apu->pulse_level[1],phase1,29);
+        if(wave){
+            wave_phase+=wave_step;
+            mix+=gb_apu_tone_level(apu->wave_level,wave_phase,27);
+        }
+        *out++=gb_apu_filter(&dc,mix);
+    }
+    apu->voice[0].phase=phase0;
+    apu->voice[1].phase=phase1;
+    if(wave)apu->voice[2].phase=wave_phase;
+    apu->dc=dc;
+}
+
+static inline __attribute__((always_inline)) void gb_apu_noise_samples(GbApu *apu,
+        int16_t *out,unsigned count,unsigned narrow,unsigned fast,unsigned wave){
+    GbApuVoice *voice=&apu->voice[3];
+    unsigned phase=voice->phase,step=voice->step,noise=apu->noise;
+    int low=voice->low,high=voice->high;
+    uint32_t wave_phase=wave?apu->voice[2].phase:0,wave_step=wave?apu->voice[2].step:0;
+    int32_t dc=apu->dc;
+    for(unsigned i=0;i<count;i++){
+        phase+=step;
+        if(fast){
+            noise=gb_apu_noise_wide_step(noise,phase>>16);
+        }else if(narrow){
+            if(phase>=65536u)noise=gb_apu_noise_advance(noise,phase>>16,1);
+        }else noise=gb_apu_noise_wide_advance(noise,phase>>16);
+        phase&=65535u;
+        int mix=out[i]+((noise&1u)?low:high);
+        if(wave){
+            wave_phase+=wave_step;
+            mix+=gb_apu_tone_level(apu->wave_level,wave_phase,27);
+        }
+        out[i]=gb_apu_filter(&dc,mix);
+    }
+    voice->phase=phase;
+    apu->noise=(uint16_t)noise;
+    if(wave)apu->voice[2].phase=wave_phase;
+    apu->dc=dc;
+}
+
+static __attribute__((noinline)) void gb_apu_wave_noise_samples(GbApu *apu,int16_t *out,unsigned count){
+    gb_apu_noise_samples(apu,out,count,0,1,1);
+}
+
+static void gb_apu_mix(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count,unsigned active){
+    if(!active){
+        int32_t dc=apu->dc;
+        if((uint32_t)dc<512u)memset(out,0,count*sizeof(*out));
+        else for(unsigned i=0;i<count;i++)out[i]=gb_apu_filter(&dc,0);
+        apu->dc=dc;
+        return;
+    }
+    if(active==3){gb_apu_filtered_pulses(apu,out,count,0);return;}
+    if(active==7){gb_apu_filtered_pulses(apu,out,count,1);return;}
+    if(active==15&&!(io[0x22]&8u)&&apu->voice[3].step<=14u*65536u){
+        gb_apu_pulse_samples(apu,out,count);
+        gb_apu_wave_noise_samples(apu,out,count);
+        return;
+    }
     /* Filter in the final voice's pass when it is the wave or noise. */
     if(active==4){gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,0,&apu->dc);return;}
-    if(active&1u)gb_apu_tone_samples(&apu->voice[0],apu->pulse_level[0],29,out,count,0,NULL);
-    else memset(out,0,count*sizeof(*out));
-    if(active&2u)gb_apu_tone_samples(&apu->voice[1],apu->pulse_level[1],29,out,count,1,NULL);
-    if(active&4u){
-        if(!(active&8u)){
-            gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,1,&apu->dc);
-            return;
+    if(active==12)gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,0,NULL);
+    else{
+        switch(active&3u){
+        case 3:gb_apu_pulse_samples(apu,out,count);break;
+        case 2:gb_apu_tone_samples(&apu->voice[1],apu->pulse_level[1],29,out,count,0,NULL);break;
+        case 1:gb_apu_tone_samples(&apu->voice[0],apu->pulse_level[0],29,out,count,0,NULL);break;
+        default:memset(out,0,count*sizeof(*out));break;
         }
-        gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,1,NULL);
+        if(active&4u){
+            if(!(active&8u)){
+                gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,1,&apu->dc);
+                return;
+            }
+            gb_apu_tone_samples(&apu->voice[2],apu->wave_level,27,out,count,1,NULL);
+        }
+    }
+    if(active&8u){
+        if(io[0x22]&8u)gb_apu_noise_samples(apu,out,count,1,0,0);
+        else if(apu->voice[3].step<=14u*65536u)gb_apu_noise_samples(apu,out,count,0,1,0);
+        else gb_apu_noise_samples(apu,out,count,0,0,0);
+        return;
     }
     int32_t dc=apu->dc;
-    if(active&8u){
-        GbApuVoice *voice=&apu->voice[3];
-        unsigned phase=voice->phase,step=voice->step,noise=apu->noise,narrow=io[0x22]&8u;
-        int low=voice->low,high=voice->high;
-        for(unsigned i=0;i<count;i++){
-            phase+=step;
-            if(phase>=65536u)noise=gb_apu_noise_advance(noise,phase>>16,narrow);
-            phase&=65535u;
-            out[i]=gb_apu_filter(&dc,out[i]+((noise&1u)?low:high));
-        }
-        voice->phase=phase;
-        apu->noise=(uint16_t)noise;
-    }else for(unsigned i=0;i<count;i++)out[i]=gb_apu_filter(&dc,out[i]);
+    for(unsigned i=0;i<count;i++)out[i]=gb_apu_filter(&dc,out[i]);
     apu->dc=dc;
+}
+
+/* Register and divider events delimit batches of at most GB_APU_BATCH_MAX
+ * samples. Constant lanes still run, but their phase can advance at once. */
+static void gb_apu_samples(GbApu *apu,const uint8_t *io,int16_t *out,unsigned count){
+    unsigned active=apu->active;
+    int constant=0;
+    GbApuVoice *noise=&apu->voice[3];
+    if((active&8u)&&noise->low==noise->high){
+        uint32_t phase=noise->phase+count*noise->step;
+        unsigned clocks=phase>>16;
+        if(clocks){
+            apu->noise=(uint16_t)((io[0x22]&8u)?gb_apu_noise_advance(apu->noise,clocks,1):
+                gb_apu_noise_wide_advance(apu->noise,clocks));
+        }
+        noise->phase=phase&65535u;
+        constant+=noise->low;
+        active&=~8u;
+    }
+    if((active&4u)&&(!(io[0x1c]&96u)||!apu->voice[2].gain)){
+        apu->voice[2].phase+=count*apu->voice[2].step;
+        constant+=apu->wave_level[0];
+        active&=~4u;
+    }
+    for(unsigned channel=0;channel<2;channel++){
+        GbApuVoice *pulse=&apu->voice[channel];
+        unsigned bit=1u<<channel;
+        if((active&bit)&&pulse->low==pulse->high){
+            pulse->phase+=count*pulse->step;
+            constant+=pulse->low;
+            active&=~bit;
+        }
+    }
+    /* The filter subtracts dc / 512 rounded toward negative infinity.
+     * Shifting its origin by the constant level incorporates that level
+     * exactly, without a separate operation on each sample. */
+    int32_t dc_offset=constant*512;
+    apu->dc-=dc_offset;
+    gb_apu_mix(apu,io,out,count,active);
+    apu->dc+=dc_offset;
 }
 
 #endif

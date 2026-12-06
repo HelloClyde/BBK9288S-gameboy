@@ -4,7 +4,7 @@ static int ui_mode,selection,quit_requested,paint_pending;
 static uint8_t key_pressed,touch_pressed;
 static const char *notice;
 
-typedef enum { MENU_RESUME, MENU_PICK_ROM, MENU_SAVE, MENU_SOUND, MENU_HELP, MENU_EXIT } MenuAction;
+typedef enum { MENU_RESUME, MENU_PICK_ROM, MENU_SAVE_SNAPSHOT, MENU_LOAD_SNAPSHOT, MENU_SOUND, MENU_HELP, MENU_EXIT } MenuAction;
 typedef struct { const char *label; MenuAction action; } MenuItem;
 typedef struct { const MenuItem *items; int count; } Menu;
 
@@ -18,11 +18,11 @@ enum { MENU_LEFT=8, MENU_WIDTH=144, MENU_TOP=26,
 
 static const MenuItem playing_menu[]={
     {"继续游戏",MENU_RESUME}, {"选择 ROM",MENU_PICK_ROM},
-    {"保存进度",MENU_SAVE},
+    {"保存快照",MENU_SAVE_SNAPSHOT}, {"恢复快照",MENU_LOAD_SNAPSHOT},
 #ifdef GB_ENABLE_AUDIO
     {"声音：关",MENU_SOUND},
 #endif
-    {"操作说明",MENU_HELP}, {"保存并退出",MENU_EXIT}
+    {"操作说明",MENU_HELP}, {"退出游戏",MENU_EXIT}
 };
 static const MenuItem empty_menu[]={
     {"选择 ROM",MENU_PICK_ROM},
@@ -191,14 +191,14 @@ static void render_ui(void){
     if(ui_mode==UI_HELP){
         memset(frame,255,sizeof(frame));
         text(12,10,"操作说明",0);rectangle(8,29,144,1,5);
-        text(8,42,"方向键：移动\n确定 / Z：A\n返回 / X：B\n空格：START\n退格：SELECT\nTAB / F1：菜单\n\n下方按钮可触屏操作\n退出前请保存进度\n"
+        text(8,42,"机身方向键移动\n确定键对应 A\n退出键对应 B\n\n方向和 A / B 也可触屏\n底部是 START / SELECT\n手柄右上角三横线打开菜单\n\n快照记录当前画面和进度\n退出游戏时写入存档\n"
 #ifdef GB_ENABLE_AUDIO
             "菜单可开关声音"
 #else
             "支持黑白 GB，无声音"
 #endif
             ,0);
-        button(8,216,144,20,"确定 / 返回：回到菜单");return;
+        button(8,216,144,20,"返回菜单");return;
     }
 
     memset(frame,255,GB_VIDEO_GAME_UI_BYTES);
@@ -207,9 +207,11 @@ static void render_ui(void){
         rounded(36,56,88,31,6,12);
         rectangle(44,56,72,1,14);
         text(56,65,"选择 ROM",0);
+        if(notice)text(4,127,notice,0);
     }else{
         Menu menu=current_menu();
-        text(15,8,loaded?rom_title:"菜单",0);
+        if(notice)text(4,8,notice,0);
+        else text(15,8,loaded?rom_title:"菜单",0);
         rectangle(MENU_LEFT,22,MENU_WIDTH,1,9);
         for(int i=0;i<menu.count;i++){
             int y=MENU_TOP+i*MENU_ROW_HEIGHT;
@@ -221,7 +223,6 @@ static void render_ui(void){
             text(15,y+2,label,i==selection?15:0);
         }
     }
-    if(notice)text(4,127,notice,0);
     render_controls();
 }
 static void pause_game(void){

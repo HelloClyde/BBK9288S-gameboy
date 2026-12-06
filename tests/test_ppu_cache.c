@@ -150,6 +150,49 @@ int main(void){
 #ifdef GB_IDLE_VIDEO_PRIME
     if(!primed)return 3;
 #endif
+    /* A full-width window may start inside a range, and later ranges must
+     * continue its row counter while observing intervening tile changes. */
+    static const uint8_t window_starts[]={0,3,71,143};
+    for(frame_number=0;frame_number<32;frame_number++){
+        unsigned map=frame_number&1,mode=(frame_number>>1)&1;
+        uint16_t map_base=(uint16_t)(0x9800+map*1024);
+        gb.hram_io[IO_LCDC]=LCDC_ENABLE|LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE|LCDC_OBJ_ENABLE|
+            (map?LCDC_WINDOW_MAP:LCDC_BG_MAP)|(mode?LCDC_TILE_SELECT:0);
+        gb.hram_io[IO_WX]=7;
+        gb.display.WY=window_starts[(frame_number>>2)&3];
+        gb.display.window_clear=(frame_number&16)?248:0;
+        gb.hram_io[IO_SCX]=(uint8_t)(frame_number*7);
+        gb.hram_io[IO_SCY]=(uint8_t)(frame_number*11);
+        __gb_write(&gb,0xff47,0xe4);
+        draw_band_span(0,74);
+        for(i=0;i<4;i++)__gb_write(&gb,map_base+(gb.display.window_clear>>3)*32+i,(uint8_t)random_value());
+        __gb_write(&gb,mode?0x8000:0x9000,(uint8_t)random_value());
+        draw_band_span(74,98);
+        draw_band_span(98,144);
+        printf("full-window %u %08x %u\n",frame_number,game_image_digest(),gb.display.window_clear);
+    }
+    /* Keep a shifted window steady, then change one map row, a sprite and
+     * part of a cached band between otherwise identical sweeps. */
+    for(unsigned pass=0;pass<6;pass++){
+        unsigned display=LCDC_ENABLE|LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE|LCDC_OBJ_ENABLE|LCDC_TILE_SELECT;
+        gb.hram_io[IO_LCDC]=(uint8_t)display;
+        gb.hram_io[IO_WX]=7;gb.display.WY=3;gb.display.window_clear=251;
+        gb.hram_io[IO_SCX]=20;gb.hram_io[IO_SCY]=21;
+        __gb_write(&gb,0xff47,0xe4);
+        if(pass==2)__gb_write(&gb,0x9809,(uint8_t)(gb.vram[0x1809]^1));
+        if(pass==3){
+            __gb_write(&gb,0xfe00,72);
+            __gb_write(&gb,0xfe01,24);
+        }
+        if(pass==4){
+            draw_band_span(0,51);
+            gb.hram_io[IO_LCDC]=(uint8_t)(display&~LCDC_WINDOW_ENABLE);
+            draw_band_span(51,54);
+            gb.hram_io[IO_LCDC]=(uint8_t)display;
+            draw_band_span(54,144);
+        }else draw_band_span(0,144);
+        printf("reused-window %u %08x %u\n",pass,game_image_digest(),gb.display.window_clear);
+    }
     /* Revisit uniform map rows through both tile addressing modes, then
      * replace a tile or add detail within the tile itself. */
     for(unsigned mode=0;mode<2;mode++)for(unsigned map=0;map<2;map++)

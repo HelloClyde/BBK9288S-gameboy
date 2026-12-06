@@ -143,7 +143,16 @@ static GbGamePixels frame_storage[2] GB_VIDEO_ALIGN4;
 static GbGamePixels *render_buffer=frame_storage,*presented_buffer=frame_storage+1;
 #define render_frame (*render_buffer)
 #define complete_frame (*presented_buffer)
+#if defined(GB_ENABLE_DIRTY_LCD_ROWS) && defined(GB_ENABLE_TWO_BIT_GAME)
+#define GB_DIRTY_LCD_ROWS 1
+typedef uint8_t GbWrittenRows[LCD_HEIGHT];
+static GbWrittenRows written_rows[2] GB_VIDEO_ALIGN4;
+static GbWrittenRows *working_rows=written_rows,*completed_rows=written_rows+1;
+static int complete_pixels_dirty;
+#define render_written (*working_rows)
+#else
 static uint8_t render_written[LCD_HEIGHT] GB_VIDEO_ALIGN4;
+#endif
 
 static inline void gb_copy_previous_game_row(unsigned line){
     if(render_written[line])return;
@@ -171,6 +180,12 @@ static inline void gb_commit_render_buffer(void){
     GbGamePixels *finished=render_buffer;
     render_buffer=presented_buffer;
     presented_buffer=finished;
+#ifdef GB_DIRTY_LCD_ROWS
+    GbWrittenRows *finished_rows=working_rows;
+    working_rows=completed_rows;
+    completed_rows=finished_rows;
+    complete_pixels_dirty=1;
+#endif
     memset(render_written,0,sizeof(render_written));
 }
 #else
@@ -181,7 +196,18 @@ static unsigned frame_active,frame_steps;
 #if defined(GB_ENABLE_PROFILE) && !defined(GB_HOST)
 static uint32_t frame_compute_ticks;
 #endif
-static uint8_t ram[128*1024],cache[CACHE_SLOTS][16384];
+enum { GB_CART_RAM_MAX_BYTES=128*1024 };
+#ifdef GB_HOST
+static uint8_t ram[GB_CART_RAM_MAX_BYTES];
+#elif defined(GB_NATIVE_CORE_TEST)
+/* The bare QEMU harness reserves this range below its saved states. */
+static uint8_t *const ram=(void *)0x022c0000;
+#else
+/* Allocate the cartridge's actual save size so the D300 loader does not
+ * reserve the largest supported cartridge in the fixed application area. */
+static uint8_t *ram;
+#endif
+static uint8_t cache[CACHE_SLOTS][16384];
 static uint8_t *bank_map[512] __attribute__((used));
 /* Each non-null entry covers 4 KiB of side-effect-free reads. ROM cache
  * changes and cartridge control writes refresh the affected entries. */
@@ -189,8 +215,11 @@ static const uint8_t *read_map[16];
 static int slot_bank[CACHE_SLOTS],next_slot;
 static IoFile *rom_file;
 static uint8_t *preloaded_rom;
+enum { GB_ROM_PRELOAD_MAX_BYTES=1024*1024 };
 static uint32_t preloaded_bytes;
 static uint32_t rom_size,ram_size,frame_count,cache_misses;
+static uint32_t saved_ram_hash,snapshot_rom_hash;
+static int snapshot_rom_hashed;
 static volatile uint32_t rendered_frame_count,game_present_count,video_submit_count;
 static int loaded,is_demo,rtc_cart,core_fault;
 static int ram_dirty __attribute__((used));
@@ -240,12 +269,21 @@ static void refresh_read_map(struct gb_s *g){
     read_map[14]=g->wram;read_map[15]=NULL;
 }
 #ifndef GB_DISABLE_FAST_MEMORY
+#ifdef GB_NATIVE_REPEAT_LOOP
+#include "repeat_loop.h"
+#endif
 static inline __attribute__((always_inline)) uint8_t gb9288_read_fast(struct gb_s *g,uint16_t address){
     const uint8_t *p=read_map[address>>12];
+#ifdef GB_NATIVE_REPEAT_LOOP
+    if(gb_repeat_recording)gb_repeat_read(g,address,p);
+#endif
     if(p)return p[address&4095];
     return __gb_read_slow(g,address);
 }
 static inline __attribute__((always_inline)) void gb9288_write_fast(struct gb_s *g,uint_fast16_t address,uint8_t value){
+#ifdef GB_NATIVE_REPEAT_LOOP
+    if(gb_repeat_recording)gb_repeat_write(g,address,value);
+#endif
     if(address>=0x8000 && address<0xa000){
 #ifdef PEANUT_GB_PACKED_LCD
         gb9288_vram_write(g,address-0x8000,value);
@@ -303,7 +341,7 @@ static void gb9288_packed_draw_range(struct gb_s *,unsigned,unsigned);
 #include "opcode_profile.h"
 #endif
 
-static void clear_cache(void){
+static void reset_execution_caches(void){
 #ifdef PEANUT_GB_NATIVE_CPU
     gb9288_native_cpu_reset();
 #endif
@@ -313,6 +351,9 @@ static void clear_cache(void){
 #ifdef PEANUT_GB_PACKED_LCD
     gb9288_invalidate_video_cache();
 #endif
+}
+static void clear_cache(void){
+    reset_execution_caches();
     unsigned i;memset(bank_map,0,sizeof(bank_map));memset(read_map,0,sizeof(read_map));
     for(i=0;i<CACHE_SLOTS;i++)slot_bank[i]=-1;
     next_slot=0;cache_misses=0;
@@ -354,7 +395,7 @@ static void release_preload(void){
 static void try_preload_rom(void){
 #ifndef GB_DISABLE_ROM_PRELOAD
     uint8_t *data=NULL;unsigned bytes=rom_size,i;
-    if(is_demo)return;if(bytes>1024*1024)bytes=1024*1024;
+    if(is_demo)return;if(bytes>GB_ROM_PRELOAD_MAX_BYTES)bytes=GB_ROM_PRELOAD_MAX_BYTES;
 #ifndef GB_HOST
     if(!tpDL_CRTLTable||!tpDL_CRTLTable->CRTL_malloc||!tpDL_CRTLTable->CRTL_free)return;
 #endif
@@ -384,7 +425,12 @@ static void core_error(struct gb_s *g,enum gb_error_e e,uint16_t address){
 static void publish_line(uint_fast8_t line){
     if(line==143){
 #if defined(PEANUT_GB_PACKED_HALT_DRAW) && PEANUT_GB_HIGH_LCD_ACCURACY
-        if(!packed_frame_dirty){rendered_frame_count++;return;}
+        if(!packed_frame_dirty){
+#ifdef GB_DIRTY_LCD_ROWS
+            complete_pixels_dirty=0;
+#endif
+            rendered_frame_count++;return;
+        }
         packed_frame_dirty=0;
 #endif
 #ifdef GB_FRAME_BUFFER_SWAP
@@ -425,6 +471,9 @@ static void draw_line(struct gb_s *g,const uint8_t *pixels,uint_fast8_t line){
     GB_PHASE_START(phase_pack_start);
     PROFILE_START(pack_start);
     (void)g;if(line>=144)return;
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    packed_window_invalidate(line,line+1);
+#endif
 #if defined(PEANUT_GB_PACKED_HALT_DRAW) && PEANUT_GB_HIGH_LCD_ACCURACY
     packed_halt_valid=0;packed_frame_dirty=1;
 #endif
@@ -500,6 +549,11 @@ static int load_with_backup(const char *path,uint8_t *data,unsigned size){
     if(b==1)return 1;
     return (r<0||b<0)?-1:0;
 }
+static uint32_t file_hash(uint32_t hash,const void *data,unsigned size){
+    const uint8_t *bytes=data;
+    while(size--)hash=(hash^*bytes++)*16777619u;
+    return hash;
+}
 static void rtc_path(char *out){size_t n=str_length(save_path);memcpy(out,save_path,n+1);memcpy(out+n-3,"RTC",4);}
 static inline void emulator_sync_draw(void){
 #ifdef GB_NATIVE_DRAW_ACROSS_SLICES
@@ -529,7 +583,10 @@ static int emulator_save(void){
     char p[PATH_CAP];
     if(!loaded||is_demo)return 1;
     emulator_sync_draw();
-    if(ram_size && ram_dirty && !commit_file(save_path,ram,ram_size)){emu_error="保存失败，请检查目录";return 0;}
+    if(ram_size && ram_dirty){
+        if(!commit_file(save_path,ram,ram_size)){emu_error="保存失败，请检查目录";return 0;}
+        saved_ram_hash=file_hash(2166136261u,ram,ram_size);
+    }
     if(rtc_cart){
 #ifdef PEANUT_GB_BATCH_TIMING
         __gb_sync_timers(&gb);
@@ -552,10 +609,17 @@ static void emulator_close(void){
 #endif
     if(io_valid(rom_file))io_close(rom_file);rom_file=NULL;loaded=0;frame_active=frame_steps=0;
     release_preload();
+#if !defined(GB_HOST) && !defined(GB_NATIVE_CORE_TEST)
+    if(ram)bb9288_free(ram);
+    ram=NULL;
+    read_map[10]=read_map[11]=NULL;
+#endif
+    ram_size=0;
 }
 static int emulator_open(const char *path){
     uint8_t header[0x150];unsigned code,type;long size;size_t n,saves;int r;char p[PATH_CAP];
     emulator_close();clear_cache();emu_error=NULL;core_fault=0;ram_size=0;ram_dirty=0;frame_count=0;
+    snapshot_rom_hashed=0;
     rendered_frame_count=game_present_count=video_submit_count=0;
     memset(&gb,0,sizeof(gb));memset(frame,255,sizeof(frame));
     memset(render_frame,255,sizeof(render_frame));memset(complete_frame,255,sizeof(complete_frame));
@@ -586,9 +650,19 @@ static int emulator_open(const char *path){
     }
     r=gb_init(&gb,rom_read,ram_read,ram_write,core_error,NULL);
     if(r!=GB_INIT_NO_ERROR){emu_error=r==GB_INIT_INVALID_CHECKSUM?"ROM 头校验失败":"不支持此卡带";goto fail;}
-    if(gb_get_save_size_s(&gb,&saves)!=0 || saves>sizeof(ram)){emu_error="存档容量不支持";goto fail;}
-    ram_size=(uint32_t)saves;memset(ram,255,ram_size);rtc_cart=type==0x0f||type==0x10;
+    if(gb_get_save_size_s(&gb,&saves)!=0||saves>GB_CART_RAM_MAX_BYTES){emu_error="存档容量不支持";goto fail;}
+    ram_size=(uint32_t)saves;
+#if !defined(GB_HOST) && !defined(GB_NATIVE_CORE_TEST)
+    if(ram_size){
+        void *memory=bb9288_malloc(ram_size);
+        if(!memory||memory==(void *)(intptr_t)-1){emu_error="存档内存不足";goto fail;}
+        ram=memory;
+    }
+#endif
+    if(ram_size)memset(ram,255,ram_size);
+    rtc_cart=type==0x0f||type==0x10;
     if(!is_demo && ram_size && load_with_backup(save_path,ram,ram_size)<0){emu_error="存档损坏，请保留并检查";goto fail;}
+    if(ram_size)saved_ram_hash=file_hash(2166136261u,ram,ram_size);
     if(!is_demo && rtc_cart){rtc_path(p);if(load_with_backup(p,gb.rtc_real.bytes,5)<0){emu_error="时钟文件损坏";goto fail;}}
     try_preload_rom();gb_get_rom_name(&gb,rom_title);gb_init_lcd(&gb,draw_line);
 #ifdef GB_HEAP_PACKED_RENDER_CACHES
@@ -602,6 +676,7 @@ static int emulator_open(const char *path){
     loaded=1;return 1;
 fail:emulator_close();return 0;
 }
+#include "snapshot.h"
 /* -1=error, 0=more CPU work remains, 1=one logical frame completed.
  * The watchdog counts the whole frame, not each individual slice. */
 static int emulator_slice(uint8_t pressed,unsigned budget){

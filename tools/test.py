@@ -1,5 +1,5 @@
 """Host integration tests and optional Peanut-GB upstream CPU/PPU regressions."""
-import argparse,re,shutil,subprocess
+import argparse,re,shutil,subprocess,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 def run(args):subprocess.run([str(x) for x in args],cwd=ROOT,check=True)
@@ -77,6 +77,9 @@ def main():
     device_flags=re.findall(r'^#define (GB_(?:ENABLE|DISABLE)_[A-Z0-9_]+) 1$',
                             (ROOT/'src/9288s.c').read_text(encoding='utf8'),re.M)
     device_ppu=['-D'+flag+'=1' for flag in device_flags if not flag.startswith('GB_ENABLE_NATIVE_')]
+    run(['gcc','-O2','-std=c99',*device_ppu,'tests/test_snapshot.c','-o','build/test-snapshot.exe'])
+    with tempfile.TemporaryDirectory(prefix='snapshot-test-',dir=ROOT/'build') as fixture:
+        run([ROOT/'build/test-snapshot.exe',fixture])
     for name,defines in [('packed',[]),('optimized',[*world,'-DGB_ENABLE_SHIFTED_WORLD_BACKGROUND=1']),
                          ('incremental',incremental),('scanline-ranges',scanline_ranges),('world-tiles',world_tiles),
                          ('sprite-lines',[*world_tiles,'-DGB_ENABLE_SPRITE_LINE_CACHE=1']),

@@ -44,6 +44,7 @@ static unsigned pending_frames;
 static int clock_failed;
 static uint32_t last_presented_frame;
 static int touching,key_held,timer_active,picker_pending,picker_active;
+static MenuAction snapshot_pending;
 static int controls_valid;
 static uint8_t shown_controls;
 
@@ -121,9 +122,18 @@ static void present(void){
         gb_copy_video_words((volatile gb_video_word_t *)LCD_VRAM,
                             (const gb_video_word_t *)frame,GB_VIDEO_FRAME_BYTES/4);
     }else{
-        if(copy_game)
-            gb_copy_video_words((volatile gb_video_word_t *)LCD_VRAM,
-                                (const gb_video_word_t *)complete_frame,GB_VIDEO_GAME_BYTES/4);
+        if(copy_game){
+            volatile gb_video_word_t *lcd=(volatile gb_video_word_t *)LCD_VRAM;
+            const gb_video_word_t *pixels=(const gb_video_word_t *)complete_frame;
+#ifdef GB_DIRTY_LCD_ROWS
+            /* A consecutive frame can reuse untouched LCD rows. A repaint
+             * or a missed presentation must reconstruct the whole image. */
+            if(!force&&rendered_frame_count-last_presented_frame==1){
+                if(complete_pixels_dirty)gb_copy_game_rows(lcd,pixels,*completed_rows);
+            }else
+#endif
+                gb_copy_video_words(lcd,pixels,GB_VIDEO_GAME_BYTES/4);
+        }
         if(copy_controls){
 #ifdef GB_ENABLE_TWO_BIT_GAME
 #ifdef GB_NEUTRAL_CONTROLS_CACHE
@@ -321,6 +331,12 @@ static void open_rom_picker(void){
     dialog.defualtDir=default_dir;dialog.filter="*.gb|*.gbc||";
     picker_active=1;
     if(timer_active){tpDL_GUITable->KillTimer(window,1);timer_active=0;}
+    /* Both LCD depths use the same memory. Hand over a white surface so the
+     * native scanout cannot decode menu pixels in the new format. */
+    if((LCD_MODE&0x07u)!=(saved_lcd_mode&0x07u)){
+        volatile gb_video_word_t *pixels=(volatile gb_video_word_t *)LCD_VRAM;
+        for(unsigned i=0;i<GB_VIDEO_FRAME_BYTES/sizeof(*pixels);i++)pixels[i]=~(gb_video_word_t)0;
+    }
     LCD_MODE=saved_lcd_mode;
     tpDL_GUITable->SetInstantPaint(saved_instant_paint);
     tpDL_GUITable->ShowStatusBarAndDesktop(TRUE,FALSE);
@@ -350,10 +366,11 @@ static void open_rom_picker(void){
 }
 static void activate_selection(void){
     Menu menu=current_menu();
-    switch(menu.items[selection].action){
+    MenuAction action=menu.items[selection].action;
+    switch(action){
     case MENU_RESUME:close_menu();break;
     case MENU_PICK_ROM:picker_pending=1;break;
-    case MENU_SAVE:notice=emulator_save()?"进度已保存":emu_error;break;
+    case MENU_SAVE_SNAPSHOT:case MENU_LOAD_SNAPSHOT:snapshot_pending=action;break;
 #ifdef GB_ENABLE_AUDIO
     case MENU_SOUND:notice=emulator_set_sound(!sound_enabled)?NULL:"声音开启失败";break;
 #endif
@@ -498,6 +515,14 @@ T_WORD App_Main(void){
         }
         if(quit_requested)break;
         if(picker_pending&&!touching&&!key_held)open_rom_picker();
+        if(snapshot_pending&&!touching&&!key_held){
+            int restore=snapshot_pending==MENU_LOAD_SNAPSHOT;
+            snapshot_pending=MENU_RESUME;
+            if(!emulator_snapshot(restore))notice=emu_error;
+            else if(restore)resume_game();
+            else notice="快照已保存";
+            paint_pending=1;
+        }
         if(quit_requested)break;
         now=app_tick();delta=now-last_clock;last_clock=now;
         if(clock_failed){pause_game();notice="系统时钟读取失败";}

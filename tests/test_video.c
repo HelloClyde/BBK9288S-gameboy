@@ -1,5 +1,6 @@
 /* Compare the packed implementation with the scalar pixel definition. */
 #define GB_HOST 1
+#define GB_ENABLE_DIRTY_LCD_ROWS 1
 #include "../src/video.h"
 #include <assert.h>
 #include <stdio.h>
@@ -37,6 +38,21 @@ int main(void){
     for(i=0;i<4810;i++)destination[i]=0xdeadbeefu;
     gb_copy_video_words(destination,source,GB_VIDEO_GAME_BYTES/4);
     for(i=GB_VIDEO_GAME_BYTES/4;i<4810;i++)assert(destination[i]==0xdeadbeefu);
-    puts("PASS: 65536 eight-pixel patterns, layer flags, all alignment pairs, VRAM lengths/tails and keyboard preservation");
+
+    uint8_t rows[GB_VIDEO_GAME_LINES] GB_VIDEO_ALIGN4;
+    for(unsigned pass=0;pass<260;pass++){
+        for(i=0;i<GB_VIDEO_GAME_LINES;i++){
+            seed=seed*1664525u+1013904223u;
+            if(pass<2)rows[i]=(uint8_t)pass;
+            else if(pass==2)rows[i]=(i==0||i==GB_VIDEO_GAME_LINES-1);
+            else rows[i]=(seed>>24)<pass-3;
+        }
+        for(i=0;i<4810;i++)destination[i]=0xdeadbeefu;
+        gb_copy_game_rows(destination,source,rows);
+        for(i=0;i<GB_VIDEO_GAME_BYTES/4;i++)
+            assert(destination[i]==(rows[i/GB_VIDEO_GAME_WORDS]?source[i]:0xdeadbeefu));
+        for(i=GB_VIDEO_GAME_BYTES/4;i<4810;i++)assert(destination[i]==0xdeadbeefu);
+    }
+    puts("PASS: packed pixels, alignment, video copy lengths and tails, dirty rows and keyboard preservation");
     return 0;
 }

@@ -5,7 +5,6 @@
 enum {
     GB_AUDIO_QUEUE=2048,
     GB_AUDIO_BLOCK=GB_APU_RATE/40,
-    GB_AUDIO_TARGET=4*GB_AUDIO_BLOCK,
     GB_AUDIO_START=7*GB_AUDIO_BLOCK
 };
 
@@ -14,7 +13,6 @@ typedef struct {
     uint32_t clocks,rendered;
     unsigned div_phase,sample_phase;
     volatile unsigned head,tail;
-    unsigned speed,fraction;
     int16_t queue[GB_AUDIO_QUEUE];
 #ifndef GB_HOST
     AUDIOHANDLE handle;
@@ -106,8 +104,6 @@ static void gb_audio_suspend(void){
     gb_audio->block_sent=0;
     gb_audio->block_ready=0;
 #endif
-    gb_audio->speed=256;
-    gb_audio->fraction=0;
     gb_audio->tail=gb_audio->head;
 }
 
@@ -125,7 +121,6 @@ static int gb_audio_prepare(void){
     memset(sound,0,sizeof(*sound));
     sound->div_phase=((gb.hram_io[IO_DIV]&31u)<<8)|gb.counter.div_count;
     gb_apu_reset(&sound->apu,gb.hram_io);
-    sound->speed=256;
     gb_audio=sound;
     return 1;
 }
@@ -145,55 +140,45 @@ static volatile struct {
     uint32_t writes,bytes,signal_blocks,underrun_samples,max_write,write_units,callbacks;
 } gb_audio_stats;
 
-/* Match playback to the emulation rate while retaining some queued sound
- * for uneven frame times. One consumer runs at a time. */
+static unsigned gb_audio_copy(int16_t *out,const int16_t *source,unsigned count){
+    unsigned signal=0;
+    if(count>=2&&!(((uintptr_t)out|(uintptr_t)source)&3u)){
+        typedef uint32_t PcmPair __attribute__((__may_alias__));
+        PcmPair *destination=(PcmPair *)out;
+        const PcmPair *input=(const PcmPair *)source;
+        for(unsigned pairs=count/2;pairs;pairs--){
+            uint32_t pair=*input++;
+            *destination++=pair;
+            signal|=pair;
+        }
+        out=(int16_t *)destination;
+        source=(const int16_t *)input;
+        count&=1u;
+    }
+    while(count--){
+        int16_t sample=*source++;
+        *out++=sample;
+        signal|=(uint16_t)sample;
+    }
+    return signal;
+}
+
+/* Keep the source sample rate. Hold a partial block for the next request
+ * and supply silence in the current block while the emulator catches up. */
 static unsigned gb_audio_fill(GbAudio *sound,int16_t *out,unsigned count){
     unsigned head=sound->head,cursor=sound->tail;
     __asm__ volatile("" ::: "memory");
-    unsigned available=head-cursor,step=sound->speed;
-    if(available<GB_AUDIO_TARGET-160&&step>64)step-=4;
-    if(available>GB_AUDIO_TARGET+160&&step<272)step+=4;
-    sound->speed=step;
-    if(!available){
+    if(head-cursor<count){
         memset(out,0,count*sizeof(*out));
         gb_audio_stats.underrun_samples+=count;
         return 0;
     }
-    unsigned phase=sound->fraction,signal=0,limit=available<<8;
-    /* A slow frame can leave less source audio than this request needs.
-     * Stretch that audio across the request and retain an interpolation point. */
-    if(phase+count*step>=limit)step=(limit-1-phase)/count;
-    unsigned start=cursor&(GB_AUDIO_QUEUE-1),end=(phase+count*step)>>8;
-    if(end+1<available&&start+end+1<GB_AUDIO_QUEUE){
-        const int16_t *span=sound->queue+start;
-        for(unsigned i=0;i<count;i++){
-            unsigned index=phase>>8;
-            int sample=span[index],next=span[index+1];
-            sample+=((next-sample)*(int)(phase&255u))>>8;
-            phase+=step;
-            out[i]=(int16_t)sample;
-            signal|=(unsigned)sample;
-        }
-        cursor+=phase>>8;
-        phase&=255u;
-    }else{
-        /* The buffer wraps or the last sample has no interpolation partner. */
-        for(unsigned i=0;i<count;i++){
-            int sample=sound->queue[cursor&(GB_AUDIO_QUEUE-1)];
-            if(phase&&head-cursor>1){
-                int next=sound->queue[(cursor+1)&(GB_AUDIO_QUEUE-1)];
-                sample+=((next-sample)*(int)phase)>>8;
-            }
-            phase+=step;
-            cursor+=phase>>8;
-            phase&=255u;
-            out[i]=(int16_t)sample;
-            signal|=(unsigned)sample;
-        }
-    }
+    unsigned start=cursor&(GB_AUDIO_QUEUE-1),first=GB_AUDIO_QUEUE-start;
+    if(first>count)first=count;
+    unsigned signal=gb_audio_copy(out,sound->queue+start,first);
+    if(first<count)signal|=gb_audio_copy(out+first,sound->queue,count-first);
     __asm__ volatile("" ::: "memory");
-    sound->tail=cursor;
-    sound->fraction=phase;
+    sound->tail=cursor+count;
     return signal;
 }
 

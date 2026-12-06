@@ -79,13 +79,21 @@ static void test_mixed_batches(void){
         gb_apu_write(&apu,io,0x30+(run&15u),run);
         apu.active=(uint8_t)(run>>4);
         gb_apu_clock(&apu,io);
-        GbApu reference=apu;
         unsigned count=1+run%GB_APU_BATCH_MAX;
-        int16_t output[GB_APU_BATCH_MAX];
-        gb_apu_samples(&apu,io,output,count);
-        for(unsigned i=0;i<count;i++)assert(output[i]==reference_sample(&reference,io));
-        assert(apu.dc==reference.dc&&apu.noise==reference.noise);
-        for(unsigned channel=0;channel<4;channel++)assert(apu.voice[channel].phase==reference.voice[channel].phase);
+        for(unsigned constant=0;constant<2;constant++){
+            GbApu mixed=apu;
+            if(constant){
+                mixed.voice[3].volume=0;gb_apu_levels(&mixed,3);
+                mixed.voice[run&1u].volume=0;gb_apu_levels(&mixed,run&1u);
+            }
+            GbApu reference=mixed;
+            int16_t output[GB_APU_BATCH_MAX];
+            gb_apu_samples(&mixed,io,output,count);
+            for(unsigned i=0;i<count;i++)assert(output[i]==reference_sample(&reference,io));
+            assert(mixed.dc==reference.dc&&mixed.noise==reference.noise);
+            for(unsigned channel=0;channel<4;channel++)assert(mixed.voice[channel].phase==reference.voice[channel].phase);
+            if(!constant)apu=mixed;
+        }
     }
 }
 
@@ -94,6 +102,7 @@ static void test_noise(void){
         unsigned state=initial;
         for(unsigned count=0;count<=72;count++){
             assert(gb_apu_noise_advance(initial,count,narrow)==state);
+            if(!narrow)assert(gb_apu_noise_wide_advance(initial,count)==state);
             unsigned bit=(state^(state>>1))&1u;
             state=(state>>1)|(bit<<14);
             if(narrow)state=(state&~64u)|(bit<<6);
@@ -101,49 +110,64 @@ static void test_noise(void){
     }
 }
 
-static void test_playback_interpolation(void){
-    const unsigned tails[]={12,GB_AUDIO_QUEUE-8,UINT32_MAX-99};
+static void test_fixed_rate_playback(void){
+    const unsigned tails[]={12,13,GB_AUDIO_QUEUE-8,UINT32_MAX-99};
     for(unsigned pass=0;pass<sizeof(tails)/sizeof(tails[0]);pass++){
         GbAudio sound={0};
         int16_t output[GB_AUDIO_BLOCK];
-        sound.speed=192;
-        sound.fraction=96;
         sound.tail=tails[pass];
-        sound.head=sound.tail+GB_AUDIO_TARGET;
-        for(unsigned i=0;i<GB_AUDIO_TARGET;i++)
+        sound.head=sound.tail+GB_AUDIO_BLOCK-1;
+        for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)
             sound.queue[(sound.tail+i)&(GB_AUDIO_QUEUE-1)]=(int16_t)(-650+(int)i*16);
+        unsigned underruns=gb_audio_stats.underrun_samples;
+        assert(!gb_audio_fill(&sound,output,GB_AUDIO_BLOCK));
+        for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==0);
+        assert(sound.tail==tails[pass]);
+        assert(gb_audio_stats.underrun_samples==underruns+GB_AUDIO_BLOCK);
+
+        sound.head++;
         assert(gb_audio_fill(&sound,output,GB_AUDIO_BLOCK));
-        for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==-650+(int)((96+192*i)>>4));
-        assert(sound.tail==tails[pass]+150&&sound.fraction==96);
+        for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==-650+(int)i*16);
+        assert(sound.tail==sound.head);
+        assert(gb_audio_stats.underrun_samples==underruns+GB_AUDIO_BLOCK);
     }
 }
 
 static void test_slow_playback(void){
     GbAudio sound={0};
     int16_t output[GB_AUDIO_BLOCK];
-    sound.speed=256;
     sound.head=GB_AUDIO_QUEUE-8;
     sound.tail=sound.head;
     unsigned underruns=gb_audio_stats.underrun_samples;
+    unsigned silence=0;
     for(unsigned block=0;block<80;block++){
         unsigned limit=sound.head+GB_AUDIO_BLOCK/3;
         while(sound.head!=limit){
             sound.queue[sound.head&(GB_AUDIO_QUEUE-1)]=(int16_t)(1000+(sound.head&255));
             sound.head++;
         }
-        assert(gb_audio_fill(&sound,output,GB_AUDIO_BLOCK));
-        for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]>=1000&&output[i]<=1255);
-        assert(sound.head-sound.tail<GB_AUDIO_TARGET);
+        unsigned tail=sound.tail;
+        unsigned available=sound.head-tail;
+        unsigned signal=gb_audio_fill(&sound,output,GB_AUDIO_BLOCK);
+        if(available>=GB_AUDIO_BLOCK){
+            assert(signal&&sound.tail==tail+GB_AUDIO_BLOCK);
+            for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==1000+(int)((tail+i)&255));
+        }else{
+            assert(!signal&&sound.tail==tail);
+            for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==0);
+            silence+=GB_AUDIO_BLOCK;
+        }
+        assert(sound.head-sound.tail<GB_AUDIO_BLOCK);
     }
-    assert(gb_audio_stats.underrun_samples==underruns);
+    assert(silence>0&&gb_audio_stats.underrun_samples==underruns+silence);
     sound.tail=sound.head;
     assert(!gb_audio_fill(&sound,output,GB_AUDIO_BLOCK));
-    assert(gb_audio_stats.underrun_samples==underruns+GB_AUDIO_BLOCK);
+    assert(gb_audio_stats.underrun_samples==underruns+silence+GB_AUDIO_BLOCK);
     for(unsigned i=0;i<GB_AUDIO_BLOCK;i++)assert(output[i]==0);
 }
 
 int main(void){
-    test_voices();test_noise();test_mixed_batches();test_playback_interpolation();test_slow_playback();
+    test_voices();test_noise();test_mixed_batches();test_fixed_rate_playback();test_slow_playback();
     assert(!sound_enabled&&!gb_audio&&emulator_open(NULL)&&!gb_audio);
     assert(emulator_set_sound(1)&&gb_audio);
     __gb_write(&gb,0xff26,0);

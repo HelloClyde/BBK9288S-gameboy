@@ -14,14 +14,45 @@ static uint32_t gb_render_counts[10];
 /* Render in the LCD's packed format. Cache background-only rows so moving
  * OAM sprites do not force the static map to be decoded again. */
 static uint32_t video_epoch[2]={1,1},map_epoch[2][32],oam_epoch=1;
+#if defined(GB_ENABLE_HALT_BACKGROUND_SWEEP) && defined(GB_ENABLE_HALT_VIEWPORT) && \
+    defined(GB_ENABLE_TWO_BIT_GAME) && defined(GB_ENABLE_WORLD_BACKGROUND) && \
+    defined(GB_ENABLE_CIRCULAR_WORLD_COPY) && defined(GB_ENABLE_NARROW_RENDER_KEYS) && \
+    defined(GB_ENABLE_DIRECT_BACKGROUND_ROWS) && defined(GB_ENABLE_SHARED_SPRITE_COMMANDS)
+#define GB_HALT_BACKGROUND_SWEEP 1
+#endif
+#if defined(GB_HALT_BACKGROUND_SWEEP) && defined(GB_ENABLE_FULL_WINDOW_SWEEP) && \
+    defined(GB_ENABLE_FULL_WINDOW_ROWS) && defined(GB_ENABLE_CONSTANT_BG_PALETTE)
+#define GB_FULL_WINDOW_SWEEP 1
+#endif
 #if defined(GB_ENABLE_HALT_SPRITE_CACHE) && defined(PEANUT_GB_PACKED_HALT_DRAW) && \
     defined(GB_ENABLE_SHARED_SPRITE_COMMANDS) && PEANUT_GB_HIGH_LCD_ACCURACY
 #define GB_HALT_SPRITE_CACHE 1
+#endif
+#if defined(GB_FULL_WINDOW_SWEEP) && defined(GB_HALT_SPRITE_CACHE) && defined(GB_ENABLE_SWEEP_SPRITE_LIST)
+#define GB_FULL_WINDOW_BAND_REUSE 1
+typedef struct {
+    uint32_t viewport, window, first_map, last_map, tiles, sprites;
+} PackedFullWindowBand;
+static PackedFullWindowBand packed_full_window_bands[LCD_HEIGHT/8];
+static uint32_t packed_full_window_valid;
+static inline unsigned packed_window_band_mask(unsigned first,unsigned end){
+    return ((1u<<((end+7)>>3))-1u)^((1u<<(first>>3))-1u);
+}
+static inline void packed_window_invalidate(unsigned first,unsigned end){
+    if(packed_full_window_valid)packed_full_window_valid&=~packed_window_band_mask(first,end);
+}
+#else
+#define packed_window_invalidate(first,end) ((void)0)
+#endif
+#ifdef GB_HALT_SPRITE_CACHE
 static uint32_t packed_sprite_versions[144],packed_sprite_generation,packed_sprite_sweep;
 static struct { uint32_t oam,tiles,settings; } packed_sprite_inputs;
 static void packed_clear_sprite_versions(void){
     memset(packed_sprite_versions,0,sizeof(packed_sprite_versions));
     packed_sprite_generation=0;
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    packed_full_window_valid=0;
+#endif
 }
 #else
 #define packed_clear_sprite_versions() ((void)0)
@@ -46,7 +77,7 @@ static inline unsigned packed_palette_inverted(unsigned palette){
 }
 #endif
 static PackedTileRow packed_tile_cache[3072];
-static uint32_t packed_tile_valid[3072],packed_tile_epoch=1;
+static uint8_t packed_tile_valid[3072],packed_tile_epoch=1;
 #ifdef GB_ENABLE_ALIGNED_TILE_ROWS
 typedef char GbPackedTileAlignment[(offsetof(struct gb_s,vram)%2==0&&__alignof__(struct gb_s)>=2)?1:-1];
 #endif
@@ -113,14 +144,24 @@ static uint32_t packed_world_tile_reset[2];
 static struct { uint32_t before,now; unsigned mask; } packed_world_tile_changes[2];
 #if defined(GB_ENABLE_OBJECT_TILE_CACHE) && PEANUT_GB_IS_LITTLE_ENDIAN
 #define GB_OBJECT_TILE_CACHE 1
-enum { PACKED_OBJECT_TILES=64 };
-static struct { unsigned key; uint32_t version; } packed_object_tile_tags[PACKED_OBJECT_TILES];
+enum { PACKED_OBJECT_TILES=128 };
 typedef struct { uint32_t color,keep; } PackedObjectTileRow;
+typedef struct {
+    unsigned key;
+    uint32_t version;
+    PackedObjectTileRow rows[8];
+} PackedObjectTile;
 #ifdef GB_HEAP_PACKED_RENDER_CACHES
-static PackedObjectTileRow (*packed_object_tiles)[8];
+static PackedObjectTile *packed_object_tiles;
 #else
-static PackedObjectTileRow packed_object_tiles[PACKED_OBJECT_TILES][8];
+static PackedObjectTile packed_object_tiles[PACKED_OBJECT_TILES];
 #endif
+static void packed_clear_object_tiles(void){
+#ifdef GB_HEAP_PACKED_RENDER_CACHES
+    if(!packed_object_tiles)return;
+#endif
+    for(unsigned slot=0;slot<PACKED_OBJECT_TILES;slot++)packed_object_tiles[slot].key=0;
+}
 #endif
 #endif
 #ifdef GB_PACKED_WORLD_TILE_REPAIR
@@ -170,6 +211,9 @@ static gb_video_word_t packed_world_shifted[512][32];
 static uint8_t packed_world_shifted_valid[512];
 #endif
 static void packed_world_clear(void){
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    packed_full_window_valid=0;
+#endif
 #ifdef GB_WINDOW_STRIP_CACHE
     if(packed_window_bands)memset(packed_window_bands,0,PACKED_WINDOW_BANDS*sizeof(*packed_window_bands));
 #endif
@@ -186,7 +230,7 @@ static void packed_world_clear(void){
     memset(packed_world_tile_reset,0,sizeof(packed_world_tile_reset));
     memset(packed_world_tile_changes,0,sizeof(packed_world_tile_changes));
 #ifdef GB_OBJECT_TILE_CACHE
-    memset(packed_object_tile_tags,0,sizeof(packed_object_tile_tags));
+    packed_clear_object_tiles();
 #endif
 #endif
 #ifdef GB_PACKED_WORLD_TILE_REPAIR
@@ -214,7 +258,7 @@ static void packed_open_optional_caches(void){
 #ifdef GB_OBJECT_TILE_CACHE
     packed_object_tiles=bb9288_malloc(PACKED_OBJECT_TILES*sizeof(*packed_object_tiles));
     if(packed_object_tiles==(void *)(intptr_t)-1)packed_object_tiles=NULL;
-    memset(packed_object_tile_tags,0,sizeof(packed_object_tile_tags));
+    packed_clear_object_tiles();
 #endif
 }
 static void packed_close_optional_caches(void){
@@ -250,6 +294,9 @@ static inline __attribute__((always_inline)) void gb9288_bg_all_tiles_changed(vo
 #endif
 }
 static inline __attribute__((always_inline)) void gb9288_video_changed(void){
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    packed_full_window_valid=0;
+#endif
 #ifdef PEANUT_GB_PACKED_HALT_DRAW
     packed_halt_valid=0;
 #endif
@@ -773,7 +820,7 @@ static inline __attribute__((always_inline)) void packed_world_build_span(struct
     unsigned invert=mode?0:128;
     unsigned first=(mode?VRAM_TILES_1:VRAM_TILES_2)/2+row;
     const PackedTileRow *values=packed_tile_cache+first;
-    const uint32_t *tags=packed_tile_valid+first;
+    const uint8_t *tags=packed_tile_valid+first;
     unsigned epoch=packed_tile_epoch;
 #if defined(GB_ENABLE_WORLD_TILE_PAIRS) && defined(GB_ENABLE_TWO_BIT_GAME) && PEANUT_GB_IS_LITTLE_ENDIAN
     gb_video_word_t *pairs=(gb_video_word_t *)(out+begin);
@@ -1373,7 +1420,7 @@ static uint32_t packed_line_sprites[144][MAX_SPRITES_LINE];
 static uint16_t packed_line_palette[144];
 static uint8_t packed_line_sprite_counts[144];
 static uint8_t packed_sprites[144][MAX_SPRITES_LINE];
-static uint8_t packed_sprite_counts[144],packed_oam_copy[OAM_SIZE];
+static uint8_t packed_sprite_counts[144] GB_VIDEO_ALIGN4,packed_oam_copy[OAM_SIZE];
 static uint32_t packed_oam_epoch;
 static unsigned packed_sprite_height;
 #if defined(GB_ENABLE_SWEEP_SPRITE_LIST) && defined(GB_HALT_SPRITE_CACHE)
@@ -1557,6 +1604,9 @@ static GB_PACKED_OUTLINE uint8_t *gb9288_packed_background(struct gb_s *g){
     unsigned line=g->hram_io[IO_LY],lcdc=g->hram_io[IO_LCDC],wx=g->hram_io[IO_WX];
     unsigned sx=g->hram_io[IO_SCX],sy=g->hram_io[IO_SCY],wy=g->display.WY;
     uint32_t key0=sx|sy<<8|(lcdc&0x79)<<16|packed_palette(g)<<24;
+#endif
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+    packed_full_window_valid&=~(1u<<(line>>3));
 #endif
     unsigned mode=(lcdc&LCDC_TILE_SELECT)?1:0,world_key=(key0>>24)|(mode<<8);
     unsigned window=(lcdc&LCDC_WINDOW_ENABLE)&&line>=wy&&wx<=166;
@@ -1764,11 +1814,7 @@ static struct {
 static uint32_t gb_halt_render_counts[3];
 #endif
 
-#if defined(GB_ENABLE_HALT_BACKGROUND_SWEEP) && defined(GB_ENABLE_HALT_VIEWPORT) && \
-    defined(GB_ENABLE_TWO_BIT_GAME) && defined(GB_ENABLE_WORLD_BACKGROUND) && \
-    defined(GB_ENABLE_CIRCULAR_WORLD_COPY) && defined(GB_ENABLE_NARROW_RENDER_KEYS) && \
-    defined(GB_ENABLE_DIRECT_BACKGROUND_ROWS) && defined(GB_ENABLE_SHARED_SPRITE_COMMANDS)
-#define GB_HALT_BACKGROUND_SWEEP 1
+#ifdef GB_HALT_BACKGROUND_SWEEP
 #if defined(GB_ENABLE_SOLID_TILE_SWEEP) && defined(GB_CONSTANT_BG_PALETTE)
 #define GB_SOLID_TILE_SWEEP 1
 static inline __attribute__((always_inline)) unsigned packed_sweep_fill_tile(
@@ -1790,13 +1836,20 @@ static inline __attribute__((always_inline)) unsigned packed_sweep_fill_tile(
     return 1;
 }
 #endif
-/* During this sweep the window is hidden and the viewport and VRAM are fixed.
- * Resolve common dependencies once, and publish after the last scanline. */
+/* Both the background and an aligned full-width window can use one tile
+ * plane across a fixed range. Publish only after the last scanline. */
 static inline __attribute__((always_inline)) void packed_background_sweep_impl(
-        struct gb_s *g,unsigned first,unsigned end,uint32_t key,unsigned flat){
-    unsigned mode=(key>>(16+4))&1,x=(uint8_t)key,y=(uint8_t)((key>>8)+first);
-    unsigned map=(key>>(16+3))&1,world_key=(key>>24)|(mode<<8);
+        struct gb_s *g,unsigned first,unsigned end,uint32_t key,unsigned flat,uint32_t window_key){
+    unsigned window=window_key!=0;
+    if(!window)packed_window_invalidate(first,end);
+    unsigned mode=(key>>(16+4))&1,x=window?0:(uint8_t)key;
+    unsigned y=window?g->display.window_clear:(uint8_t)((key>>8)+first);
+    unsigned map=(window?key>>(16+6):key>>(16+3))&1,world_key=(key>>24)|(mode<<8);
     uint32_t tiles=video_epoch[mode];
+#if defined(GB_PACKED_WORLD_TILE_EPOCHS) && defined(GB_ENABLE_WORLD_TILE_BACKGROUND_REUSE)
+    uint32_t reusable_tiles=0;
+    unsigned reusable_band=32;
+#endif
 #ifdef GB_SOLID_TILE_SWEEP
     unsigned uniform=~0u;
 #endif
@@ -1816,6 +1869,8 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
 #else
         uint32_t map_version=row_versions[y>>3];
 #endif
+        uint32_t row_window=window?window_key|(y<<16):0;
+        unsigned same_map=(window?tag->win_map:tag->bg_map)==map_version;
         unsigned valid=packed_line_valid[line],previous_sprites=packed_line_sprite_counts[line];
         unsigned had_sprites=valid&&previous_sprites,sprites_same,has_sprites=0;
 #ifdef GB_SWEEP_SPRITE_LIST
@@ -1830,12 +1885,19 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
             has_sprites=packed_line_sprite_counts[line];
         }
 #if defined(GB_PACKED_WORLD_TILE_EPOCHS) && defined(GB_ENABLE_WORLD_TILE_BACKGROUND_REUSE)
-        if(!flat&&tag->tiles!=tiles&&tag->viewport==key&&tag->window==0&&tag->bg_map==map_version&&
-                packed_world_tiles_unchanged(map*32+(y>>3),map_version,
-                    packed_world_request(world_key,x,0,160),tag->tiles))
-            tag->tiles=tiles;
+        if(!flat&&tag->tiles!=tiles&&tag->viewport==key&&tag->window==row_window&&same_map){
+            unsigned band=y>>3;
+            /* A window tile-map row shares its tile dependencies across eight scanlines. */
+            if((window&&reusable_band==band&&reusable_tiles==tag->tiles)||
+                    packed_world_tiles_unchanged(map*32+band,map_version,
+                        packed_world_request(world_key,x,0,160),tag->tiles)){
+                reusable_band=band;
+                reusable_tiles=tag->tiles;
+                tag->tiles=tiles;
+            }
+        }
 #endif
-        unsigned same_background=tag->tiles==tiles&&tag->viewport==key&&tag->window==0&&tag->bg_map==map_version;
+        unsigned same_background=tag->tiles==tiles&&tag->viewport==key&&tag->window==row_window&&same_map;
 #ifdef GB_CONSTANT_BG_PALETTE
 #ifdef GB_ENABLE_FLAT_SWEEP_FILL
         if(flat)same_background=valid&&packed_flat_bg_unchanged(tag->viewport,key);
@@ -1845,8 +1907,8 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
 #endif
         GB_RENDER_COUNT(0);
 #if defined(GB_PROFILE_RENDER_COUNTS) || defined(GB_PROFILE_PHASES)
-        unsigned tiles_changed=tag->tiles!=tiles,viewport_changed=tag->viewport!=key||tag->window!=0;
-        unsigned map_changed=tag->bg_map!=map_version;
+        unsigned tiles_changed=tag->tiles!=tiles,viewport_changed=tag->viewport!=key||tag->window!=row_window;
+        unsigned map_changed=!same_map;
 #ifdef GB_PROFILE_RENDER_COUNTS
         gb_render_counts[1]+=tiles_changed;gb_render_counts[2]+=viewport_changed;gb_render_counts[3]+=map_changed;
 #endif
@@ -1893,7 +1955,7 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
 #endif
             }
             if(has_sprites)gb_copy_video_words((volatile gb_video_word_t *)out,(const gb_video_word_t *)cache,GB_VIDEO_GAME_WORDS);
-            *tag=(PackedBackgroundTag){tiles,key,0,map_version,0};
+            *tag=(PackedBackgroundTag){tiles,key,row_window,window?0:map_version,window?map_version:0};
         }
         GB_PHASE_ADD(background,background_start);
         if(has_sprites){
@@ -1913,6 +1975,7 @@ static inline __attribute__((always_inline)) void packed_background_sweep_impl(
 #endif
         packed_frame_dirty=1;
     }
+    if(window)g->display.window_clear=(uint8_t)y;
     if(end==144){
         GB_PHASE_START(pack_start);
         publish_line(143);
@@ -2038,6 +2101,7 @@ static __attribute__((noinline)) void packed_draw_window_strip(struct gb_s *g,
  * a later range needs it. */
 static __attribute__((noinline)) void packed_scrolling_sweep(struct gb_s *g,unsigned first,unsigned end,
         uint32_t key,unsigned window_pos){
+    packed_window_invalidate(first,end);
     unsigned mode=(key>>20)&1,map=(key>>19)&1,x=(uint8_t)key,y=(uint8_t)((key>>8)+first);
     unsigned world_key=packed_world_request((key>>24)|(mode<<8),x,0,160);
     uint32_t tiles=video_epoch[mode];
@@ -2197,12 +2261,89 @@ static __attribute__((noinline)) void packed_background_sweep(struct gb_s *g,uns
         return;
     }
 #endif
-    packed_background_sweep_impl(g,first,end,key,0);
+    packed_background_sweep_impl(g,first,end,key,0,0);
 }
 #ifdef GB_CONSTANT_BG_PALETTE
 static __attribute__((noinline)) void packed_flat_background_sweep(struct gb_s *g,unsigned first,unsigned end,uint32_t key){
-    packed_background_sweep_impl(g,first,end,key,1);
+    packed_background_sweep_impl(g,first,end,key,1,0);
 }
+#endif
+#ifdef GB_FULL_WINDOW_SWEEP
+#ifdef GB_FULL_WINDOW_BAND_REUSE
+static __attribute__((noinline)) void packed_draw_full_window(struct gb_s *g,unsigned first,unsigned end,
+        uint32_t key,unsigned window_pos){
+    packed_background_sweep_impl(g,first,end,key&0xffff0000u,0,0x01000000u|window_pos);
+}
+
+static unsigned packed_window_sprite_version(struct gb_s *g,unsigned line){
+    if(!(g->hram_io[IO_LCDC]&LCDC_OBJ_ENABLE))return 0;
+    const gb_video_word_t *counts=(const gb_video_word_t *)(packed_sprite_counts+line);
+    return (counts[0]|counts[1])?packed_sprite_sweep:0;
+}
+
+/* A band describes the pixels already composed for eight screen rows. A
+ * shifted window can draw from two tile-map rows in one screen band. */
+static __attribute__((noinline)) void packed_full_window_sweep(struct gb_s *g,unsigned first,unsigned end,
+        uint32_t key,unsigned window_pos){
+    unsigned aligned_first=(first+7)&~7u,stop=end&~7u;
+    if(aligned_first>=stop||!packed_sprite_sweep){
+        packed_window_invalidate(first,end);
+        packed_draw_full_window(g,first,end,key,window_pos);
+        return;
+    }
+    if(first<aligned_first){
+        packed_window_invalidate(first,aligned_first);
+        packed_draw_full_window(g,first,aligned_first,key,window_pos);
+        first=aligned_first;
+    }
+    unsigned y=g->display.window_clear,mode=(key>>20)&1,map=(key>>22)&1;
+    uint32_t tiles=video_epoch[mode],matches=0;
+#ifdef GB_PACKED_WORLD_TILE_EPOCHS
+    unsigned world_key=(key>>24)|(mode<<8);
+#endif
+    key&=0xffff0000u;
+    for(unsigned line=first;line<stop;line+=8,y=(y+8)&255u){
+        unsigned index=line>>3,bit=1u<<index,first_band=y>>3,last_band=((y+7)&255u)>>3;
+        uint32_t window=window_pos|(y<<16),first_map=map_epoch[map][first_band],last_map=map_epoch[map][last_band];
+        uint32_t sprites=packed_window_sprite_version(g,line);
+        PackedFullWindowBand *cached=packed_full_window_bands+index;
+        if((packed_full_window_valid&bit)&&cached->viewport==key&&cached->window==window&&
+                cached->sprites==sprites&&cached->first_map==first_map&&cached->last_map==last_map&&
+                (cached->tiles==tiles
+#ifdef GB_PACKED_WORLD_TILE_EPOCHS
+                ||(packed_world_tiles_unchanged(map*32+first_band,first_map,
+                    packed_world_request(world_key,0,0,160),cached->tiles)&&
+                    (first_band==last_band||packed_world_tiles_unchanged(map*32+last_band,last_map,
+                        packed_world_request(world_key,0,0,160),cached->tiles)))
+#endif
+                ))matches|=bit;
+        *cached=(PackedFullWindowBand){key,window,first_map,last_map,tiles,sprites};
+        packed_full_window_valid|=bit;
+    }
+    while(first<stop){
+        unsigned start=first,skip=matches&(1u<<(first>>3));
+        do{first+=8;}while(first<stop&&!!(matches&(1u<<(first>>3)))==!!skip);
+        if(skip){
+            g->display.window_clear+=(uint8_t)(first-start);
+            g->hram_io[IO_LY]=(uint8_t)(first-1);
+            if(first==144){
+                GB_PHASE_START(pack_start);
+                publish_line(143);
+                GB_PHASE_ADD(pack,pack_start);
+            }
+        }else packed_draw_full_window(g,start,first,key,window_pos);
+    }
+    if(stop<end){
+        packed_window_invalidate(stop,end);
+        packed_draw_full_window(g,stop,end,key,window_pos);
+    }
+}
+#else
+static __attribute__((noinline)) void packed_full_window_sweep(struct gb_s *g,unsigned first,unsigned end,
+        uint32_t key,unsigned window_pos){
+    packed_background_sweep_impl(g,first,end,key&0xffff0000u,0,0x01000000u|window_pos);
+}
+#endif
 #endif
 #endif
 
@@ -2234,6 +2375,16 @@ static inline __attribute__((always_inline)) void packed_draw_fixed_range(struct
 #if defined(GB_ENABLE_STATIC_WINDOW_SWEEP) && defined(GB_OBJECT_SWEEP)
     batch_window|=end-first>=PACKED_OBJECT_SWEEP_MIN_ROWS&&(lcdc&LCDC_OBJ_ENABLE);
 #endif
+#endif
+#ifdef GB_FULL_WINDOW_SWEEP
+    unsigned wy=window_pos>>8;
+    if((lcdc&(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE))==(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE)&&
+            (uint8_t)window_pos==7&&wy<end&&!packed_flat_bg_palette((uint8_t)(row_key>>24))){
+        if(first<wy){packed_background_sweep(g,first,wy,row_key);first=wy;}
+        packed_full_window_sweep(g,first,end,row_key,window_pos);
+    }else
+#endif
+#if defined(GB_SCROLL_SWEEP_DIRECT) && defined(GB_ENABLE_WINDOW_STRIP_SWEEP)
     if((lcdc&(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE))==(LCDC_BG_ENABLE|LCDC_WINDOW_ENABLE)&&
             (window_pos>>8)<end&&packed_aligned_window_strip((uint8_t)window_pos)&&
             batch_window&&

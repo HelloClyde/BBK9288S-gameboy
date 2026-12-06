@@ -182,14 +182,20 @@ static const PackedObjectTileRow *packed_object_tile(struct gb_s *g,unsigned til
         unsigned palette,unsigned flip,unsigned phase,const uint32_t *table){
     unsigned slot=(tile*17+phase*7+flip*13+palette*29)&(PACKED_OBJECT_TILES-1);
     unsigned key=1+tile+(packed_sprite_palette_keys[palette]<<8)+(flip<<17)+(phase<<18);
+#ifdef GB_PACKED_WORLD_TILE_HISTORY
+    uint32_t version=tile==packed_world_tile_runs[1].tile?
+        video_epoch[1]:packed_world_tile_history[1][tile];
+#else
     uint32_t version=packed_world_tile_epochs[1][tile>>4];
+#endif
     if(version<packed_world_tile_reset[1])version=packed_world_tile_reset[1];
-    PackedObjectTileRow *rows=packed_object_tiles[slot];
-    if(packed_object_tile_tags[slot].key==key&&packed_object_tile_tags[slot].version==version)return rows;
-    packed_decode_object_rows(rows,g->vram+tile*16,table,phase,flip);
-    packed_object_tile_tags[slot].key=key;
-    packed_object_tile_tags[slot].version=version;
-    return rows;
+    PackedObjectTile *cached=packed_object_tiles+slot;
+    if(cached->key!=key||cached->version!=version){
+        packed_decode_object_rows(cached->rows,g->vram+tile*16,table,phase,flip);
+        cached->key=key;
+        cached->version=version;
+    }
+    return cached->rows;
 }
 
 static __attribute__((noinline)) void packed_draw_front_span(struct gb_s *g,unsigned x,
